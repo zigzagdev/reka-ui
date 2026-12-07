@@ -30,7 +30,7 @@ import { Primitive } from '@/Primitive'
 import { RovingFocusItem } from '@/RovingFocus'
 import { getActiveElement, handleAndDispatchCustomEvent } from '@/shared'
 import { injectTreeRootContext } from './TreeRoot.vue'
-import { flatten } from './utils'
+import { getDescendants } from './utils'
 
 defineOptions({
   inheritAttrs: false,
@@ -44,11 +44,17 @@ const emits = defineEmits<TreeItemEmits<T>>()
 
 defineSlots<{
   default?: (props: {
+    /** Whether the item is currently expanded */
     isExpanded: boolean
+    /** Whether the item is currently selected */
     isSelected: boolean
+    /** Whether the item is partially selected. With `bubbleSelect`: some, but not all, of its descendants are selected. With `propagateSelect`: the item is selected but not all of its descendants are. `undefined` when neither applies. */
     isIndeterminate: boolean | undefined
+    /** Whether the item is disabled, either by its own `disabled` prop or by the root */
     isDisabled: boolean
+    /** Toggle the expanded state of the item */
     handleToggle: () => void
+    /** Select the item, following the root's `selectionBehavior` */
     handleSelect: () => void
   }) => any
 }>()
@@ -59,25 +65,35 @@ const hasChildren = computed(() => !!rootContext.getChildren(props.value))
 
 const isExpanded = computed(() => {
   const key = rootContext.getKey(props.value)
-  return rootContext.expanded.value.includes(key)
+  return rootContext.expandedKeys.value.has(key)
 })
 
 const isSelected = computed(() => {
   const key = rootContext.getKey(props.value)
-  return rootContext.selectedKeys.value.includes(key)
+  return rootContext.selectedKeySet.value.has(key)
 })
+
+/**
+ * Whether `child` is in the model value. `bubbleSelect` and `propagateSelect` require `multiple`,
+ * where the selected-key `Set` mirrors the model value; otherwise search the model value itself.
+ */
+function isInModelValue(child: Record<string, any>) {
+  const key = rootContext.getKey(child)
+  if (rootContext.multiple.value)
+    return rootContext.selectedKeySet.value.has(key)
+  return (rootContext.modelValue.value as any[]).some((v: any) => rootContext.getKey(v) === key)
+}
 
 const isIndeterminate = computed(() => {
   if (rootContext.bubbleSelect.value && hasChildren.value && Array.isArray(rootContext.modelValue.value)) {
-    const children = flatten<T, any>(rootContext.getChildren(props.value) || [])
+    const children = getDescendants(props.value, rootContext.getChildren)
 
-    return children.some(child => rootContext.modelValue.value.find((v: any) => rootContext.getKey(v) === rootContext.getKey(child)))
-      && !children.every(child => rootContext.modelValue.value.find((v: any) => rootContext.getKey(v) === rootContext.getKey(child)))
+    return children.some(isInModelValue) && !children.every(isInModelValue)
   }
   else if (rootContext.propagateSelect.value && isSelected.value && hasChildren.value && Array.isArray(rootContext.modelValue.value)) {
-    const children = flatten<T, any>(rootContext.getChildren(props.value) || [])
+    const children = getDescendants(props.value, rootContext.getChildren)
 
-    return !children.every(child => rootContext.modelValue.value.find((v: any) => rootContext.getKey(v) === rootContext.getKey(child)))
+    return !children.every(isInModelValue)
   }
   else {
     return undefined

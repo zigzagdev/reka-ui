@@ -18,10 +18,14 @@ export interface MonthRangePickerPrevSlot {
 <script setup lang="ts">
 import { computed } from 'vue'
 import { Primitive } from '@/Primitive'
+import { disabledAttr, useTranslations } from '@/shared'
 import { injectMonthRangePickerRootContext } from './MonthRangePickerRoot.vue'
 
 const props = withDefaults(defineProps<MonthRangePickerPrevProps>(), { as: 'button' })
+
 defineSlots<MonthRangePickerPrevSlot>()
+
+const t = useTranslations()
 
 const rootContext = injectMonthRangePickerRootContext()
 
@@ -36,13 +40,13 @@ function handleClick() {
 
 <template>
   <Primitive
-    aria-label="Previous year"
+    :aria-label="t('monthPickerPrev')"
     :as="props.as"
     :as-child="props.asChild"
     :type="props.as === 'button' ? 'button' : undefined"
     :aria-disabled="disabled || undefined"
     :data-disabled="disabled || undefined"
-    :disabled="disabled"
+    :disabled="disabledAttr(disabled, props.as, props.asChild)"
     @click="handleClick"
   >
     <slot :disabled>

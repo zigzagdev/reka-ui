@@ -1,20 +1,29 @@
 shellEmulator: true
 
 trustPolicy: no-downgrade
+# Maintenance releases of older majors, published without the provenance
+# their newer majors carry. Each one is the genuine upstream release.
+trustPolicyExclude:
+  - chokidar@4.0.3
+  - semver@5.7.2
+  - semver@6.3.1
+  - vite@5.4.21
 
 packages:
   - 'packages/*'
   - docs
   - .histoire
 overrides:
-  minimatch@>=5.0.0 <5.1.8: '>=10.2.6'
+  minimatch@>=5.0.0 <5.1.8: '>=11.0.9'
   picomatch@<2.3.2: '>=4.0.7'
   rollup@>=3.0.0 <3.30.0: '>=4.63.1'
   rollup@>=4.0.0 <4.59.0: '>=4.59.0'
   svgo@>=3.0.0 <3.3.3: '>=4.1.0'
 patchedDependencies:
   vitepress: patches/vitepress.patch
-onlyBuiltDependencies:
-  - esbuild
-  - simple-git-hooks
-  - unrs-resolver
+allowBuilds:
+  esbuild: true
+  simple-git-hooks: true
+  # Not a dependency: the docs deploy (publish.yaml) installs wrangler on the
+  # fly with `pnpm add`, which fails if workerd's build script is not allowed.
+  workerd: true

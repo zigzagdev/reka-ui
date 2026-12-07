@@ -3,7 +3,7 @@ import type { ComputedRef, Ref } from 'vue'
 import type { DataOrientation, Direction, FormFieldProps } from '../shared/types'
 import type { PrimitiveProps } from '@/Primitive'
 import { useCollection } from '@/Collection'
-import { clamp, createContext, useDirection, useFormControl, useForwardExpose } from '@/shared'
+import { clamp, createRekaContext, getDecimalCount, useDirection, useFormControl, useForwardExpose } from '@/shared'
 
 type ThumbAlignment = 'contain' | 'overflow'
 
@@ -63,16 +63,17 @@ export interface SliderRootContext {
 }
 
 export const [injectSliderRootContext, provideSliderRootContext]
-  = createContext<SliderRootContext>('SliderRoot')
+  = createRekaContext<SliderRootContext>('SliderRoot')
 </script>
 
 <script setup lang="ts">
 import { useVModel } from '@vueuse/core'
-import { computed, ref, toRaw, toRefs } from 'vue'
+import { computed, ref, toRefs } from 'vue'
+import { useAgentRegistration } from '@/shared/useAgentRegistration'
 import { VisuallyHiddenInput } from '@/VisuallyHidden'
 import SliderHorizontal from './SliderHorizontal.vue'
 import SliderVertical from './SliderVertical.vue'
-import { ARROW_KEYS, getClosestValueIndex, getDecimalCount, getNextSortedValues, hasMinStepsBetweenValues, PAGE_KEYS, roundValue } from './utils'
+import { ARROW_KEYS, getClosestValueIndex, getNextSortedValues, hasMinStepsBetweenValues, isSecondaryMouseButton, PAGE_KEYS, roundValue } from './utils'
 
 defineOptions({
   inheritAttrs: false,
@@ -130,11 +131,11 @@ function handleSlideEnd() {
   const nextValue = currentModelValue.value[valueIndexToChangeRef.value]
   const hasChanged = nextValue !== prevValue
   if (hasChanged)
-    emits('valueCommit', toRaw(currentModelValue.value))
+    emits('valueCommit', currentModelValue.value.map(value => clamp(value, min.value, max.value)))
 }
 
 function updateValues(value: number, atIndex: number, { commit } = { commit: false }) {
-  const decimalCount = getDecimalCount(step.value)
+  const decimalCount = Math.max(getDecimalCount(min.value), getDecimalCount(step.value))
   const snapToStep = roundValue(Math.round((value - min.value) / step.value) * step.value + min.value, decimalCount)
   const nextValue = clamp(snapToStep, min.value, max.value)
 
@@ -154,7 +155,7 @@ function updateValues(value: number, atIndex: number, { commit } = { commit: fal
 }
 
 const thumbElements = ref<HTMLElement[]>([])
-provideSliderRootContext({
+const agentContext = provideSliderRootContext({
   modelValue,
   currentModelValue,
   valueIndexToChangeRef,
@@ -165,6 +166,7 @@ provideSliderRootContext({
   disabled,
   thumbAlignment,
 })
+useAgentRegistration('slider', agentContext, props, currentElement, updateValues)
 </script>
 
 <template>
@@ -181,8 +183,8 @@ provideSliderRootContext({
       :inverted="inverted"
       :aria-disabled="disabled"
       :data-disabled="disabled ? '' : undefined"
-      @pointerdown="() => {
-        if (!disabled) valuesBeforeSlideStartRef = currentModelValue
+      @pointerdown="(event: PointerEvent) => {
+        if (!disabled && !isSecondaryMouseButton(event)) valuesBeforeSlideStartRef = currentModelValue
       }"
       @slide-start="!disabled && handleSlideStart($event)"
       @slide-move="!disabled && handleSlideMove($event)"

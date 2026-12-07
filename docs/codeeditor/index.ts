@@ -1,6 +1,18 @@
 import sdk from '@stackblitz/sdk'
-import { getParameters } from 'codesandbox/lib/api/define'
+import LZString from 'lz-string'
 import { version } from '../../package.json'
+
+// The format CodeSandbox's define API expects: LZ-compressed JSON as URL-safe base64.
+const PLUS = /\+/g
+const SLASH = /\//g
+const TRAILING_PADDING = /=+$/
+
+function getParameters(parameters: { files: Record<string, any>, template: string }) {
+  return LZString.compressToBase64(JSON.stringify(parameters))
+    .replace(PLUS, '-')
+    .replace(SLASH, '_')
+    .replace(TRAILING_PADDING, '')
+}
 
 export function makeCodeSandboxParams(componentName: string, sources: Record<string, string>) {
   let files: Record<string, any> = {}
@@ -86,14 +98,11 @@ function constructFiles(componentName: string, sources: Record<string, string>) 
     'typescript': 'latest',
   }
 
-  const componentFiles = Object.keys(sources).filter(key => key.endsWith('.vue') && key !== 'index.vue')
-  const components: Record<string, any> = {}
-  componentFiles.forEach((i) => {
-    components[`src/${i}`] = {
-      isBinary: false,
-      content: sources[i],
-    }
-  })
+  const sourceFiles: Record<string, { isBinary: boolean, content: string }> = {}
+  for (const [filename, content] of Object.entries(sources)) {
+    if (filename.endsWith('.ts') || (filename.endsWith('.vue') && filename !== 'index.vue'))
+      sourceFiles[`src/${filename}`] = { isBinary: false, content }
+  }
 
   const files = {
     'package.json': {
@@ -134,7 +143,7 @@ createApp(App).mount('#app')`,
       isBinary: false,
       content: sources['styles.css'],
     },
-    ...components,
+    ...sourceFiles,
     'src/global.css': {
       content: `@tailwind base;
 @tailwind components;

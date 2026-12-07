@@ -2,7 +2,7 @@
 import type { ComputedRef, Ref } from 'vue'
 import type { FieldValidateFn, FieldValidationMode, FieldValidityState } from './useFieldValidation'
 import type { PrimitiveProps } from '@/Primitive'
-import { createContext, useForwardExpose, useId } from '@/shared'
+import { createRekaContext, getReferencedId, useForwardExpose, useId } from '@/shared'
 
 export interface FieldRootProps extends PrimitiveProps {
   /**
@@ -97,6 +97,8 @@ export interface FieldRootContext {
   getControlId: () => string
   /** Id of the mounted `FieldLabel`, if any. */
   labelId: ComputedRef<string | undefined>
+  /** @internal The id a `FieldLabel` renders without a consumer `id`. */
+  generatedLabelId: string
   name: Ref<string | undefined>
   disabled: Ref<boolean>
   required: Ref<boolean>
@@ -146,7 +148,7 @@ export interface FieldRootContext {
 }
 
 export const [injectFieldRootContext, provideFieldRootContext]
-  = createContext<FieldRootContext>('FieldRoot')
+  = createRekaContext<FieldRootContext>('FieldRoot')
 </script>
 
 <script setup lang="ts">
@@ -154,7 +156,7 @@ import { isEqual } from 'ohash'
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, toRefs, watch } from 'vue'
 import { injectFormRootContext } from '@/Form/FormRoot.vue'
 import { Primitive } from '@/Primitive'
-import { createValidityState, useFieldValidation } from './useFieldValidation'
+import { createValidityState, isFilledValue, useFieldValidation } from './useFieldValidation'
 
 const props = withDefaults(defineProps<FieldRootProps>(), {
   // Vue casts an omitted `Boolean`-typed prop to `false` rather than leaving
@@ -180,7 +182,8 @@ const { disabled, required, name } = toRefs(props)
 const fieldId = ref(useId(undefined, 'reka-field'))
 const labelIdBase = useId(undefined, 'reka-field-label')
 const labelMounted = ref(false)
-const labelId = computed(() => labelMounted.value ? labelIdBase : undefined)
+// A consumer `id` on `FieldLabel` replaces the generated one.
+const labelId: ComputedRef<string | undefined> = computed(() => labelMounted.value ? getReferencedId(labelId, 'id', labelIdBase) : undefined)
 
 const touchedState = ref(false)
 const dirtyState = ref(false)
@@ -321,17 +324,6 @@ function reportControlState(state: { focused?: boolean, filled?: boolean, dirty?
     setTouched(state.touched)
 }
 
-// `filled` has to survive non-string values: non-native controls report
-// arrays (multi-`Select`) and numbers, and `Boolean(value)` gets both ends
-// wrong — `Boolean([])` is `true` for an empty multi-select, and `Boolean(0)`
-// is `false` for a legitimately selected `0`. Only `''`/`null`/`undefined`
-// (and an empty array) count as empty.
-function isFilledValue(value: unknown) {
-  if (Array.isArray(value))
-    return value.length > 0
-  return value !== undefined && value !== null && value !== ''
-}
-
 function isFilled(value: unknown) {
   return (control.value?.isFilled ?? isFilledValue)(value)
 }
@@ -402,7 +394,9 @@ function registerControl(registration: FieldControlRegistration) {
   // that remounts must not turn its current value into the initial one.
   if (!initialValueCaptured) {
     initialValueCaptured = true
-    initialValue.value = current
+    // Copied, as a parent can keep its array and edit it in place: the baseline
+    // would then change along with the value it is compared to.
+    initialValue.value = Array.isArray(current) ? [...current] : current
   }
   // A control mounted with a value (e.g. `<input value="…">`) is filled from the start.
   filled.value = isFilled(current)
@@ -471,6 +465,7 @@ provideFieldRootContext({
   fieldId,
   getControlId,
   labelId,
+  generatedLabelId: labelIdBase,
   name,
   disabled,
   required,

@@ -3,7 +3,7 @@ import type { Ref } from 'vue'
 import type { PrimitiveProps } from '@/Primitive'
 import type { AcceptableValue, Direction } from '@/shared/types'
 import { useVModel } from '@vueuse/core'
-import { createContext, getActiveElement, useDirection, useForwardExpose, useTypeahead } from '@/shared'
+import { createRekaContext, getActiveElement, useDirection, useForwardExpose, useTypeahead } from '@/shared'
 
 export type TagGroupSelectionMode = 'none' | 'single' | 'multiple'
 
@@ -69,15 +69,17 @@ interface TagGroupRootContext<T = AcceptableValue> {
 }
 
 export const [injectTagGroupRootContext, provideTagGroupRootContext]
-  = createContext<TagGroupRootContext>('TagGroupRoot')
+  = createRekaContext<TagGroupRootContext>('TagGroupRoot')
 </script>
 
 <script setup lang="ts" generic="T extends AcceptableValue = AcceptableValue">
-import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, toRefs } from 'vue'
+import { computed, getCurrentInstance, nextTick, onBeforeUnmount, onMounted, ref, shallowReactive, toRefs, watch } from 'vue'
 import { injectFieldRootContext } from '@/Field'
+import { isFilledValue } from '@/Field/useFieldValidation'
 import { compare, valueComparator } from '@/Listbox/utils'
 import { Primitive } from '@/Primitive'
 import { RovingFocusGroup } from '@/RovingFocus'
+import { provideRovingFocusNoActiveItem } from '@/RovingFocus/RovingFocusGroup.vue'
 
 const props = withDefaults(defineProps<TagGroupRootProps<T>>(), {
   selectionMode: 'none',
@@ -120,8 +122,26 @@ function isSelected(value: AcceptableValue) {
   return selectionMode.value !== 'none' && valueComparator(selectedValues.value, value as T, props.by)
 }
 
+// The selection the user last asked for, kept until the model next changes so
+// the field can tell an accepted request from a parent-driven change.
+let requestedSelection: T[] | undefined
+
 function setSelection(values: T[]) {
-  modelValue.value = selectionMode.value === 'multiple' ? values : values[0]
+  const next = selectionMode.value === 'multiple' ? values : values.slice(0, 1)
+  if (fieldContext)
+    requestedSelection = next
+  modelValue.value = selectionMode.value === 'multiple' ? next : next[0]
+}
+
+// Whether the model now holds what the user asked for. A request is used up by
+// the first model change after it, so one the parent rejected leaves nothing behind.
+function takeRequestedSelection() {
+  const requested = requestedSelection
+  requestedSelection = undefined
+  const current = selectedValues.value
+  return !!requested
+    && requested.length === current.length
+    && requested.every(item => valueComparator(current, item, props.by))
 }
 
 function toggleSelection(value: AcceptableValue) {
@@ -139,15 +159,22 @@ function toggleSelection(value: AcceptableValue) {
   }
 }
 
+let usedRemoveOnce = false
+
 // Tags are removable only when the consumer listens to `remove`, as there is
 // nothing to remove them from otherwise.
 function allowsRemoving() {
-  return Boolean(instance?.vnode.props?.onRemove)
+  const listeners = instance?.vnode.props
+  return Boolean(listeners?.onRemove || (listeners?.onRemoveOnce && !usedRemoveOnce))
 }
 
 function removeTags(value: AcceptableValue, withSelection: boolean) {
   if (!allowsRemoving() || disabled.value)
     return
+
+  // A controlled selection update can synchronously trigger another removal.
+  if (instance?.vnode.props?.onRemoveOnce)
+    usedRemoveOnce = true
 
   // Removing a selected tag with the keyboard removes the whole selection,
   // except for disabled tags, which the user cannot interact with.
@@ -238,6 +265,32 @@ function mergeIds(consumerValue: unknown, fieldValue: string | undefined) {
   return [consumerValue as string | undefined, fieldValue].filter(Boolean).join(' ') || undefined
 }
 
+// Notify the field when the selection changes, including in-place edits to a
+// controlled array. A selection request that the parent rejects leaves it alone.
+// A change to what the user asked for is the user selecting, whenever the parent
+// accepts it; anything else is programmatic, which updates `filled` but isn't dirtying.
+if (fieldContext) {
+  watch(modelValue, (value) => {
+    if (takeRequestedSelection())
+      fieldContext.handleControlInput({ value })
+    else
+      fieldContext.reportControlState({ filled: isFilledValue(value) })
+  }, { deep: 1 })
+}
+
+function handleFocusin() {
+  if (!isFocusWithin.value)
+    fieldContext?.handleControlFocus()
+  isFocusWithin.value = true
+}
+
+function handleFocusout(event: FocusEvent) {
+  if ((event.currentTarget as HTMLElement).contains(event.relatedTarget as Node | null))
+    return
+  isFocusWithin.value = false
+  fieldContext?.handleControlBlur()
+}
+
 let unregisterControl: (() => void) | undefined
 onMounted(() => {
   unregisterControl = fieldContext?.registerControl({
@@ -263,6 +316,9 @@ provideTagGroupRootContext({
   onFocusedItemUnmount,
   handleTypeahead,
 })
+
+// Tags are never active.
+provideRovingFocusNoActiveItem(() => true)
 </script>
 
 <template>
@@ -288,8 +344,8 @@ provideTagGroupRootContext({
       :data-empty="isEmpty ? '' : undefined"
       :dir="dir"
       @keydown="handleKeydown"
-      @focusin="isFocusWithin = true"
-      @focusout="(event: FocusEvent) => { if (!(event.currentTarget as HTMLElement).contains(event.relatedTarget as Node)) isFocusWithin = false }"
+      @focusin="handleFocusin"
+      @focusout="handleFocusout"
     >
       <slot :model-value="modelValue" />
     </Primitive>

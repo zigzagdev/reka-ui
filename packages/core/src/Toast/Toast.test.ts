@@ -806,14 +806,18 @@ describe('given a ToastViewport whose element is replaced', () => {
   const ReplaceableViewport = defineComponent({
     props: {
       mode: { type: String as PropType<'asChild' | 'as'>, default: 'asChild' },
+      initial: { type: String as PropType<'a' | 'none'>, default: 'a' },
+      // Render a `v-if` comment next to the element, so the slot has a fragment root.
+      sibling: { type: Boolean, default: false },
+      disableHoverPause: { type: Boolean, default: false },
     },
-    setup() {
+    setup(props) {
       const open = ref(true)
-      const variant = ref<'a' | 'b' | 'none'>('a')
+      const variant = ref<'a' | 'b' | 'none'>(props.initial)
       return { open, variant }
     },
     render() {
-      return h(ToastProvider, { duration: 1000 }, {
+      return h(ToastProvider, { duration: 1000, disableHoverPause: this.disableHoverPause }, {
         default: () => [
           h(ToastRoot, {
             'open': this.open,
@@ -824,9 +828,12 @@ describe('given a ToastViewport whose element is replaced', () => {
           this.mode === 'as'
             ? h(ToastViewport, { 'as': this.variant === 'a' ? 'ol' : 'ul', 'data-viewport': this.variant })
             : h(ToastViewport, { asChild: true }, {
-                default: () => this.variant === 'none'
-                  ? null
-                  : h('ol', { 'key': this.variant, 'data-viewport': this.variant }),
+                default: () => {
+                  const element = this.variant === 'none'
+                    ? null
+                    : h('ol', { 'key': this.variant, 'data-viewport': this.variant })
+                  return this.sibling ? [element, null] : element
+                },
               }),
         ],
       })
@@ -874,6 +881,36 @@ describe('given a ToastViewport whose element is replaced', () => {
     await replaceViewport()
     expect(newViewport).toBeTruthy()
     expect(newViewport.querySelector('li')?.textContent).toContain('Saved')
+  })
+
+  it('should teleport open toasts into the first element of a viewport that mounted empty', async () => {
+    wrapper.unmount()
+    wrapper = mount(ReplaceableViewport, { attachTo: document.body, props: { initial: 'none' } })
+    await flush()
+    wrapper.vm.variant = 'a'
+    await flush()
+    expect(document.querySelector('[data-viewport="a"] li')?.textContent).toContain('Saved')
+  })
+
+  it('should teleport open toasts into the first element of a viewport that mounted empty next to a comment', async () => {
+    wrapper.unmount()
+    wrapper = mount(ReplaceableViewport, { attachTo: document.body, props: { initial: 'none', sibling: true } })
+    await flush()
+    wrapper.vm.variant = 'a'
+    await flush()
+    expect(document.querySelector('[data-viewport="a"] li')?.textContent).toContain('Saved')
+  })
+
+  it('should forget focus inside a removed viewport child', async () => {
+    document.querySelector<HTMLElement>('[data-viewport="a"] li')!.focus()
+    await flush()
+    wrapper.vm.variant = 'none'
+    await flush()
+    // An option change asks again whether to pause, which must not see the old focus.
+    await wrapper.setProps({ disableHoverPause: true })
+    await flush()
+    await runDuration()
+    expect(wrapper.vm.open).toBe(false)
   })
 
   it('should teleport open toasts into the current viewport when `as` changes', async () => {
@@ -925,6 +962,44 @@ describe('given a ToastViewport whose element is replaced', () => {
     expect(document.querySelector('[data-viewport="b"] li')?.textContent).toContain('Saved')
   })
 
+  it('should release a hover pause when the viewport child is removed', async () => {
+    await fireEvent.pointerMove(document.querySelector('[data-viewport="a"]')!)
+    wrapper.vm.variant = 'none'
+    await flush()
+    await runDuration()
+    expect(wrapper.vm.open).toBe(false)
+  })
+
+  it('should keep a window-blur pause when the viewport child is removed', async () => {
+    vi.mocked(document.hasFocus).mockReturnValue(false)
+    window.dispatchEvent(new Event('blur'))
+    wrapper.vm.variant = 'none'
+    await flush()
+    await runDuration()
+    expect(wrapper.vm.open).toBe(true)
+  })
+
+  it('should release a hover pause when the viewport child is removed while the window is blurred', async () => {
+    await fireEvent.pointerMove(document.querySelector('[data-viewport="a"]')!)
+    vi.mocked(document.hasFocus).mockReturnValue(false)
+    window.dispatchEvent(new Event('blur'))
+    wrapper.vm.variant = 'none'
+    await flush()
+    vi.mocked(document.hasFocus).mockReturnValue(true)
+    window.dispatchEvent(new Event('focus'))
+    await runDuration()
+    expect(wrapper.vm.open).toBe(false)
+  })
+
+  it('should release a focus pause when the viewport child is removed', async () => {
+    document.querySelector<HTMLElement>('[data-viewport="a"] li')!.focus()
+    await flush()
+    wrapper.vm.variant = 'none'
+    await flush()
+    await runDuration()
+    expect(wrapper.vm.open).toBe(false)
+  })
+
   it('should collapse the stack when the viewport is replaced while hovered', async () => {
     await fireEvent.pointerMove(document.querySelector('[data-viewport="a"]')!)
     expect(document.querySelector('[data-viewport="a"]')!.hasAttribute('data-expanded')).toBe(true)
@@ -943,6 +1018,78 @@ describe('given a ToastViewport whose element is replaced', () => {
     window.dispatchEvent(new Event('focus'))
     await runDuration()
     expect(wrapper.vm.open).toBe(false)
+  })
+})
+
+describe('given a toast that unmounts before its close timer fires', () => {
+  const DURATION = 60_000
+  const App = defineComponent({
+    props: { show: { type: Boolean, default: true } },
+    setup(props) {
+      const open = ref(true)
+      return () => h(ToastProvider, { duration: DURATION }, {
+        default: () => [
+          props.show
+            ? h(ToastRoot, { 'open': open.value, 'onUpdate:open': (value: boolean) => (open.value = value) }, {
+                default: () => [h(ToastTitle, null, { default: () => 'Saved' }), h(ToastClose, null, { default: () => CLOSE_TEXT })],
+              })
+            : null,
+          h(ToastViewport),
+        ],
+      })
+    },
+  })
+  let wrapper: VueWrapper<InstanceType<typeof App>>
+
+  async function flush() {
+    await nextTick()
+    await nextTick()
+  }
+
+  beforeEach(async () => {
+    vi.useFakeTimers()
+    document.body.innerHTML = ''
+    wrapper = mount(App, { attachTo: document.body })
+    await flush()
+  })
+
+  afterEach(() => {
+    wrapper.unmount()
+    vi.restoreAllMocks()
+    vi.useRealTimers()
+  })
+
+  it('should have a pending close timer while mounted', () => {
+    expect(document.querySelector('li')).toBeTruthy()
+    expect(vi.getTimerCount()).toBeGreaterThan(0)
+  })
+
+  it('should clear the close timer when the app unmounts', () => {
+    wrapper.unmount()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('should clear the close timer when the toast is removed from the tree', async () => {
+    await wrapper.setProps({ show: false })
+    await flush()
+    expect(document.querySelector('li')).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('should clear the close timer when the toast is closed', async () => {
+    await fireEvent.click(document.querySelector('li button')!)
+    await flush()
+    expect(document.querySelector('li')).toBeNull()
+    expect(vi.getTimerCount()).toBe(0)
+  })
+
+  it('should still close the toast when the timer fires while mounted', async () => {
+    vi.advanceTimersByTime(DURATION - 1)
+    await flush()
+    expect(document.querySelector('li')).toBeTruthy()
+    vi.advanceTimersByTime(1)
+    await flush()
+    expect(document.querySelector('li')).toBeNull()
   })
 })
 
@@ -979,5 +1126,136 @@ describe('given a ToastViewport hotkey', () => {
 
     await fireEvent.keyDown(window, { key: '†', code: 'KeyT', altKey: true })
     expect(document.activeElement).toBe(viewport)
+  })
+
+  it('should focus the viewport on a hotkey written as a key name', async () => {
+    const viewport = mountViewport(['t'])
+    await fireEvent.keyDown(window, { key: 'u', code: 'KeyU' })
+    expect(document.activeElement).not.toBe(viewport)
+    await fireEvent.keyDown(window, { key: 't', code: 'KeyT' })
+    expect(document.activeElement).toBe(viewport)
+  })
+
+  it('should match a modifier with a key name', async () => {
+    const viewport = mountViewport(['ctrlKey', '/'])
+    await fireEvent.keyDown(window, { key: '/', code: 'Slash' })
+    expect(document.activeElement).not.toBe(viewport)
+    await fireEvent.keyDown(window, { key: '/', code: 'Slash', ctrlKey: true })
+    expect(document.activeElement).toBe(viewport)
+  })
+
+  it('should not treat other KeyboardEvent properties as pressed', async () => {
+    const viewport = mountViewport(['key'])
+    await fireEvent.keyDown(window, { key: 'a', code: 'KeyA' })
+    expect(document.activeElement).not.toBe(viewport)
+  })
+})
+
+describe('given a toast closed by its open prop while its content stays mounted', () => {
+  let wrapper: VueWrapper | undefined
+
+  function mountToast(duration = 1000) {
+    const open = ref(true)
+    const onUpdateOpen = vi.fn()
+    const onPause = vi.fn()
+    const onResume = vi.fn()
+    wrapper = mount(defineComponent({
+      setup() {
+        return () => h(ToastProvider, { duration }, () => [
+          h(ToastRoot, {
+            'open': open.value,
+            'forceMount': true,
+            'onUpdate:open': onUpdateOpen,
+            onPause,
+            onResume,
+          }, () => h(ToastDescription, null, () => 'Closing toast')),
+          h(ToastViewport),
+        ])
+      },
+    }), { attachTo: document.body })
+    return { open, onUpdateOpen, onPause, onResume, viewport: () => wrapper!.find<HTMLElement>('ol').element }
+  }
+
+  async function runDuration(ms: number) {
+    vi.advanceTimersByTime(ms)
+    await nextTick()
+  }
+
+  beforeEach(() => {
+    vi.useFakeTimers()
+  })
+
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = undefined
+    vi.useRealTimers()
+  })
+
+  it('does not request another close once its duration elapses', async () => {
+    const { open, onUpdateOpen } = mountToast(1000)
+    await nextTick()
+    await runDuration(400)
+
+    open.value = false
+    await nextTick()
+    await runDuration(1000)
+
+    expect(onUpdateOpen).not.toHaveBeenCalled()
+  })
+
+  it('does not request a close when the pointer leaves the viewport after it closed', async () => {
+    const { open, onUpdateOpen, viewport } = mountToast(1000)
+    await nextTick()
+
+    await fireEvent.pointerMove(viewport())
+    open.value = false
+    await nextTick()
+    await fireEvent.pointerLeave(viewport())
+    await runDuration(1500)
+
+    expect(onUpdateOpen).not.toHaveBeenCalled()
+  })
+
+  it('still balances a pause with a resume when the pointer leaves after it closed', async () => {
+    const { open, onPause, onResume, viewport } = mountToast(1000)
+    await nextTick()
+
+    await fireEvent.pointerMove(viewport())
+    open.value = false
+    await nextTick()
+    await fireEvent.pointerLeave(viewport())
+
+    expect(onPause).toHaveBeenCalledTimes(1)
+    expect(onResume).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps counting down the remaining time after it reopens', async () => {
+    const open = ref(true)
+    let remaining = Number.NaN
+    wrapper = mount(defineComponent({
+      setup() {
+        return () => h(ToastProvider, { duration: 1000 }, () => [
+          h(ToastRoot, { open: open.value, forceMount: true }, {
+            default: (slotProps: { remaining: number }) => {
+              remaining = slotProps.remaining
+              return h(ToastDescription, null, () => 'Reopening toast')
+            },
+          }),
+          h(ToastViewport),
+        ])
+      },
+    }), { attachTo: document.body })
+    const viewport = wrapper.find<HTMLElement>('ol').element
+    await nextTick()
+
+    await fireEvent.pointerMove(viewport)
+    open.value = false
+    await nextTick()
+    await fireEvent.pointerLeave(viewport)
+    open.value = true
+    await nextTick()
+    await runDuration(400)
+
+    expect(remaining).toBeLessThan(1000)
   })
 })

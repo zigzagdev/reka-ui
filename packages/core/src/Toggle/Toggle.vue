@@ -1,7 +1,7 @@
 <script lang="ts">
 import type { PrimitiveProps } from '@/Primitive'
 import type { FormFieldProps } from '@/shared/types'
-import { useFormControl, useForwardExpose, useForwardScopeId } from '@/shared'
+import { disabledAttr, useFormControl, useForwardExpose, useForwardScopeId } from '@/shared'
 import { injectToggleGroupRootContext } from '@/ToggleGroup/ToggleGroupRoot.vue'
 import VisuallyHiddenInput from '@/VisuallyHidden/VisuallyHiddenInput.vue'
 
@@ -29,10 +29,10 @@ export interface ToggleProps extends PrimitiveProps, FormFieldProps {
 </script>
 
 <script setup lang="ts">
-import type { Ref } from 'vue'
-import { useVModel } from '@vueuse/core'
 import { computed } from 'vue'
 import { Primitive } from '@/Primitive'
+import { useAgentRegistration } from '@/shared/useAgentRegistration'
+import { useControllableModel } from '@/shared/useControllableModel'
 
 defineOptions({
   inheritAttrs: false,
@@ -65,14 +65,15 @@ const { forwardRef, currentElement } = useForwardExpose()
 const scopeIdAttrs = useForwardScopeId()
 const toggleGroupContext = injectToggleGroupRootContext(null)
 
-const modelValue = useVModel(props, 'modelValue', emits, {
-  defaultValue: props.defaultValue,
-  passive: (props.modelValue === undefined) as false,
-}) as Ref<boolean>
+const modelValue = useControllableModel<boolean>(props, emits, props.defaultValue)
 
 function togglePressed() {
   modelValue.value = !modelValue.value
 }
+
+// A group item belongs to its ToggleGroupRoot's registration.
+if (!toggleGroupContext)
+  useAgentRegistration('toggle', modelValue, props, currentElement)
 
 const dataState = computed<DataState>(() => {
   return modelValue.value ? 'on' : 'off'
@@ -90,7 +91,7 @@ const isFormControl = useFormControl(currentElement)
     :aria-pressed="modelValue"
     :data-state="dataState"
     :data-disabled="disabled ? '' : undefined"
-    :disabled="disabled"
+    :disabled="disabledAttr(disabled, props.as, props.asChild)"
     v-bind="{ ...scopeIdAttrs, ...$attrs }"
     @click="togglePressed"
   >

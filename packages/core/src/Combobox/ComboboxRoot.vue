@@ -3,7 +3,7 @@ import type { ComputedRef, Ref } from 'vue'
 import type { ListboxRootProps } from '@/Listbox'
 import type { AcceptableValue, GenericComponentInstance } from '@/shared/types'
 import { usePrimitiveElement } from '@/Primitive'
-import { createContext, defineReactiveIds, useDirection, useFilter } from '@/shared'
+import { createRekaContext, defineReactiveIds, useDirection, useFilter } from '@/shared'
 
 type ComboboxRootContext<T> = {
   modelValue: Ref<T | Array<T> | undefined>
@@ -19,6 +19,8 @@ type ComboboxRootContext<T> = {
   contentId: string
   inputElement: Ref<HTMLInputElement | undefined>
   onInputElementChange: (el: HTMLInputElement) => void
+  /** Whether opening the combobox moves focus to the input. Set by `ComboboxInput`'s `focusOnOpen`. */
+  focusInputOnOpen: Ref<boolean>
   triggerElement: Ref<HTMLElement | undefined>
   onTriggerElementChange: (el: HTMLElement) => void
   highlightedElement: Ref<HTMLElement | undefined>
@@ -39,7 +41,7 @@ type ComboboxRootContext<T> = {
 }
 
 export const [injectComboboxRootContext, provideComboboxRootContext]
-  = createContext<ComboboxRootContext<AcceptableValue>>('ComboboxRoot')
+  = createRekaContext<ComboboxRootContext<AcceptableValue>>('ComboboxRoot')
 
 export type ComboboxRootEmits<T = AcceptableValue, ClearValue = never> = {
   /** Event handler called when the value changes. */
@@ -48,9 +50,11 @@ export type ComboboxRootEmits<T = AcceptableValue, ClearValue = never> = {
   'highlight': [payload: { ref: HTMLElement, value: T } | undefined]
   /** Event handler called when the open state of the combobox changes. */
   'update:open': [value: boolean]
+  /** Event handler called when a selection is blocked because it would go over `max`. The payload is the first value over the limit. */
+  'invalid': [payload: T]
 }
 
-export interface ComboboxRootProps<T = AcceptableValue, ClearValue = any> extends Omit<ListboxRootProps<T>, 'orientation' | 'selectionBehavior'> {
+export interface ComboboxRootProps<T = AcceptableValue, ClearValue = any> extends Omit<ListboxRootProps<T>, 'orientation' | 'selectionBehavior' | 'keepFocusOnValueChange'> {
   /** The controlled open state of the Combobox. Can be binded with `v-model:open`. */
   open?: boolean
   /** The open state of the combobox when it is initially rendered. <br> Use when you do not need to control its open state. */
@@ -109,9 +113,12 @@ import { createEventHook, useVModel } from '@vueuse/core'
 import { computed, getCurrentInstance, nextTick, onMounted, ref, toRefs, watch } from 'vue'
 import { ListboxRoot } from '@/Listbox'
 import { PopperRoot } from '@/Popper'
+import { useLazySlotProps } from '@/shared/lazySlotProps'
+import { useAgentRegistration } from '@/shared/useAgentRegistration'
 import { useComboboxContentPositioning } from './useComboboxContentPositioning'
 
 const props = withDefaults(defineProps<ComboboxRootProps<T, ClearValue>>(), {
+  max: 0,
   open: undefined,
   resetSearchTermOnBlur: true,
   resetSearchTermOnSelect: true,
@@ -148,6 +155,13 @@ const open = useVModel(props, 'open', emits, {
   passive: (props.open === undefined) as false,
 }) as Ref<boolean>
 
+// Read when a consumer slot uses them, not when the slot is rendered: the slot is rendered by the
+// root's element, and a read there re-renders it, and through it everything in the combobox.
+const slotProps = useLazySlotProps({
+  open: () => open.value,
+  modelValue: () => modelValue.value,
+})
+
 // `true` while `onOpenChange` is opening the list and will highlight the selected item itself
 let isOpeningInternally = false
 
@@ -162,7 +176,8 @@ async function onOpenChange(val: boolean) {
     isOpeningInternally = false
     primitiveElement.value?.highlightSelected()
     isUserInputted.value = true
-    inputElement.value?.focus()
+    if (focusInputOnOpen.value)
+      inputElement.value?.focus()
   }
   else {
     isUserInputted.value = false
@@ -177,6 +192,7 @@ const resetSearchTerm = createEventHook()
 const isUserInputted = ref(false)
 const isVirtual = ref(false)
 const inputElement = ref<HTMLInputElement>()
+const focusInputOnOpen = ref(true)
 const triggerElement = ref<HTMLElement>()
 
 const highlightedElement = computed(() => primitiveElement.value?.highlightedElement ?? undefined)
@@ -274,7 +290,7 @@ defineExpose({
   highlightSelected: primitiveElement.value?.highlightSelected,
 })
 
-provideComboboxRootContext(defineReactiveIds({
+const agentContext = provideComboboxRootContext(defineReactiveIds({
   modelValue,
   multiple,
   disabled,
@@ -287,6 +303,7 @@ provideComboboxRootContext(defineReactiveIds({
   inputElement,
   highlightedElement,
   onInputElementChange: val => inputElement.value = val,
+  focusInputOnOpen,
   triggerElement,
   onTriggerElementChange: val => triggerElement.value = val,
   parentElement,
@@ -303,6 +320,7 @@ provideComboboxRootContext(defineReactiveIds({
   getClearValue,
   unmountOnHide,
 }, ['contentId']))
+useAgentRegistration('combobox', agentContext, props, parentElement)
 </script>
 
 <template>
@@ -318,18 +336,17 @@ provideComboboxRootContext(defineReactiveIds({
       :as-child="asChild"
       :dir="dir"
       :multiple="multiple"
+      :max="props.max"
       :name="name"
       :required="required"
       :disabled="disabled"
       :highlight-on-hover="highlightOnHover"
       :loop="loop"
       :by="props.by as any"
+      @invalid="emits('invalid', $event as T)"
       @highlight="emits('highlight', $event as any)"
     >
-      <slot
-        :open="open"
-        :model-value="modelValue"
-      />
+      <slot v-bind="slotProps()" />
     </ListboxRoot>
   </PopperRoot>
 </template>

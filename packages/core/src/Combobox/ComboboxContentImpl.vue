@@ -3,7 +3,7 @@ import type { Ref } from 'vue'
 import type { DismissableLayerEmits, DismissableLayerProps } from '@/DismissableLayer'
 import type { PopperContentProps } from '@/Popper'
 
-import { createContext, getActiveElement, useContentId, useContentMounted, useFocusGuards, useForwardExpose, useForwardProps, useHideOthers } from '@/shared'
+import { createRekaContext, getActiveElement, useContentId, useContentMounted, useFocusGuards, useForwardExpose, useForwardProps } from '@/shared'
 import { useBodyScrollLock } from '@/shared/useBodyScrollLock'
 
 export type ComboboxContentImplEmits = DismissableLayerEmits
@@ -25,7 +25,7 @@ export interface ComboboxContentImplProps extends PopperContentProps, Dismissabl
 }
 
 export const [injectComboboxContentContext, provideComboboxContentContext]
-  = createContext<{
+  = createRekaContext<{
     position: Ref<'inline' | 'popper'>
   }>('ComboboxContent')
 </script>
@@ -39,9 +39,17 @@ import { PopperContent } from '@/Popper'
 import { Primitive } from '@/Primitive'
 import { injectComboboxRootContext } from './ComboboxRoot.vue'
 
-const props = withDefaults(defineProps<ComboboxContentImplProps & { present?: boolean }>(), {
+const props = withDefaults(defineProps<ComboboxContentImplProps & {
+  present?: boolean
+  /**
+   * Internal: whether the dismissal layer applies. A content that is only still mounted for
+   * its exit animation hands it back at once.
+   */
+  layerPresent?: boolean
+}>(), {
   position: 'inline',
   present: true,
+  layerPresent: undefined,
 })
 const emits = defineEmits<ComboboxContentImplEmits>()
 
@@ -62,12 +70,11 @@ useContentMounted(rootContext, currentElement)
 const scrollLocked = useBodyScrollLock(props.present && props.bodyLock)
 watch([() => props.present, () => props.bodyLock], ([present, bodyLock]) => scrollLocked.value = present && bodyLock)
 useFocusGuards()
-const ariaHiddenTarget = computed(() => props.present ? rootContext.parentElement.value : undefined)
-useHideOthers(ariaHiddenTarget)
+// The list is not modal, so the rest of the page stays in the accessibility tree while it is open.
 
 const pickedProps = computed(() => {
   if (props.position === 'popper') {
-    const { present: _, ...forwardedProps } = props
+    const { present: _, layerPresent: __, ...forwardedProps } = props
     return forwardedProps
   }
   else {
@@ -97,14 +104,25 @@ const isInputWithinContent = ref(false)
 onMounted(() => {
   if (rootContext.inputElement.value) {
     isInputWithinContent.value = currentElement.value?.contains(rootContext.inputElement.value) ?? false
-    if (props.present && isInputWithinContent.value) {
+    if (props.present && isInputWithinContent.value && rootContext.focusInputOnOpen.value) {
       rootContext.inputElement.value.focus()
     }
   }
 })
 
 watch(() => props.present, async (isPresent, wasPresent) => {
-  if (isPresent || !wasPresent)
+  if (isPresent) {
+    // Content kept mounted while closed (`unmountOnHide: false`) is still hidden when the root
+    // focuses the input on open, and a hidden input can't take focus. Focus it once it's shown.
+    if (!wasPresent && isInputWithinContent.value) {
+      await nextTick()
+      // Read `focusOnOpen` after the tick: the input may get its new value in this same update.
+      if (props.present && rootContext.focusInputOnOpen.value)
+        rootContext.inputElement.value?.focus()
+    }
+    return
+  }
+  if (!wasPresent)
     return
 
   const activeElement = getActiveElement()
@@ -136,6 +154,11 @@ function isEventTargetWithinCombobox(target: EventTarget | null) {
   return !!control && !!rootContext.parentElement.value?.contains(control)
 }
 
+// Turns on the memo of `PopperContent`'s subtree, so a position update does not re-render the
+// options. Nothing of the filter belongs in it: the items, groups and the empty state each follow
+// the filter themselves, and a filter dependency here re-rendered every item on each keystroke.
+const POPPER_MEMO_DEPENDENCIES: unknown[] = []
+
 const popperContentEvents = {
   placed: () => rootContext.onContentPlaced(contentId),
 }
@@ -151,7 +174,7 @@ const popperContentEvents = {
     >
       <DismissableLayer
         as-child
-        :present="props.present"
+        :present="props.layerPresent ?? props.present"
         :disable-outside-pointer-events="disableOutsidePointerEvents"
         @dismiss="rootContext.onOpenChange(false)"
         @focus-outside="(ev) => {
@@ -173,9 +196,7 @@ const popperContentEvents = {
           :id="rootContext.contentId"
           :ref="forwardRef"
           :scope="position === 'popper' ? 'combobox' : undefined"
-          :memo-dependencies="position === 'popper'
-            ? [rootContext.filterSearch.value, rootContext.filterState.value]
-            : undefined"
+          :memo-dependencies="position === 'popper' ? POPPER_MEMO_DEPENDENCIES : undefined"
           :data-state="rootContext.open.value ? 'open' : 'closed'"
           :data-empty="isEmpty ? '' : undefined"
           :style="{

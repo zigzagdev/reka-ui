@@ -1,5 +1,5 @@
 <script lang="ts">
-import type { Ref } from 'vue'
+import type { ComponentPublicInstance, Ref, ShallowRef } from 'vue'
 import type {
   GraceIntent,
   Side,
@@ -13,7 +13,7 @@ import type { PopperContentProps } from '@/Popper'
 import type { RovingFocusGroupEmits } from '@/RovingFocus'
 
 import {
-  createContext,
+  createRekaContext,
   getActiveElement,
   useArrowNavigation,
   useContentMounted,
@@ -29,6 +29,11 @@ export interface MenuContentContext {
   onTriggerLeave: (event: PointerEvent) => boolean
   searchRef: Ref<string>
   highlightedElement: Ref<HTMLElement | undefined>
+  /**
+   * An item hands over the flag it renders `data-highlighted` from, with its element (and the one
+   * it had before, if any). The content keeps the flag in step with `highlightedElement`.
+   */
+  onItemElementChange: (isHighlighted: ShallowRef<boolean>, element: HTMLElement | undefined, previous: HTMLElement | undefined) => void
   onKeydownNavigation: (event: KeyboardEvent) => void
   onKeydownEnter: (event: KeyboardEvent) => void
   filterElement: Ref<HTMLElement | undefined>
@@ -39,7 +44,7 @@ export interface MenuContentContext {
 }
 
 export const [injectMenuContentContext, provideMenuContentContext]
-  = createContext<MenuContentContext>('MenuContent')
+  = createRekaContext<MenuContentContext>('MenuContent')
 
 export interface MenuContentImplPrivateProps {
   /**
@@ -85,6 +90,13 @@ export interface MenuContentImplProps
    * @defaultValue false
    */
   loop?: boolean
+  /**
+   * When `true`, Space pressed while a typeahead search is in progress is added to the search
+   * instead of selecting the focused item, so that labels with several words, like "New Private Window",
+   * can be reached by typing. With no search in progress, Space still selects the focused item.
+   * @defaultValue false
+   */
+  spaceExtendsTypeahead?: boolean
 }
 
 export interface MenuRootContentTypeProps
@@ -92,7 +104,9 @@ export interface MenuRootContentTypeProps
 </script>
 
 <script setup lang="ts">
+import { unrefElement } from '@vueuse/core'
 import {
+  computed,
   onBeforeUnmount,
   ref,
   shallowRef,
@@ -108,6 +122,7 @@ import {
 import { RovingFocusGroup } from '@/RovingFocus'
 import { injectMenuContext, injectMenuRootContext } from './MenuRoot.vue'
 import {
+  ARROW_NAVIGATION_KEYS,
   FIRST_LAST_KEYS,
   focusFirst,
   getOpenState,
@@ -116,8 +131,18 @@ import {
   LAST_KEYS,
 } from './utils'
 
-const props = withDefaults(defineProps<MenuContentImplProps>(), {
+const props = withDefaults(defineProps<MenuContentImplProps & {
+  /** Internal: whether a content kept mounted while closed (`unmountOnHide: false`) is shown. */
+  present?: boolean
+  /**
+   * Internal: whether the dismissal layer and the modal hiding of the page apply. A content
+   * that is only still mounted for its exit animation hands them back at once.
+   */
+  layerPresent?: boolean
+}>(), {
   ...PopperContentPropsDefaultValue,
+  present: true,
+  layerPresent: undefined,
 })
 const emits = defineEmits<MenuContentImplPrivateEmits>()
 const menuContext = injectMenuContext()
@@ -125,8 +150,10 @@ const rootContext = injectMenuRootContext()
 
 const { trapFocus, disableOutsidePointerEvents, loop } = toRefs(props)
 
-useFocusGuards()
-useBodyScrollLock(disableOutsidePointerEvents.value)
+useFocusGuards(() => props.present)
+// A content kept mounted while closed (`unmountOnHide: false`) holds the lock only while shown.
+// Otherwise `present` never changes, and the lock is held from mount to unmount.
+const scrollLocked = useBodyScrollLock(props.present && disableOutsidePointerEvents.value)
 
 const searchRef = ref('')
 const timerRef = ref(0)
@@ -137,24 +164,76 @@ const lastPointerXRef = ref(0)
 const currentItemId = ref<string | null>(null)
 
 const rovingFocusGroupRef = ref<InstanceType<typeof RovingFocusGroup>>()
+const focusScopeRef = ref<ComponentPublicInstance>()
 const { forwardRef, currentElement: contentElement } = useForwardExpose()
 // Lets the trigger of this menu know that its content is in the document.
 useContentMounted(menuContext, contentElement)
-const { handleTypeaheadSearch } = useTypeahead()
+const { search, handleTypeaheadSearch, resetTypeahead } = useTypeahead()
 
 const highlightedElement = ref<HTMLElement>()
+// The highlight flag of every mounted item, by element. Only the item that loses the highlight and
+// the one that gets it are told, so a move costs the same in a menu of five items and of a thousand.
+// If every item compared `highlightedElement` with its own element instead, each move would queue
+// a render job per item, and so would the first highlight right after the menu opens.
+const itemHighlightFlags = new Map<HTMLElement, ShallowRef<boolean>>()
+watch(highlightedElement, (element, previous) => {
+  const previousFlag = previous && itemHighlightFlags.get(previous)
+  if (previousFlag)
+    previousFlag.value = false
+  const flag = element && itemHighlightFlags.get(element)
+  if (flag)
+    flag.value = true
+}, { flush: 'sync' })
+
+// A content kept mounted while closed stays in the focus scope and layer stacks' place
+// but leaves them, so no unmount returns focus. Let the menu know once it is hidden, with
+// the element that had focus before it was shown, which an unmount would focus back.
+let focusedBeforeShow: HTMLElement | null = null
+watch(() => props.present, (present, wasPresent) => {
+  if (present) {
+    if (!wasPresent)
+      focusedBeforeShow = getActiveElement() as HTMLElement | null
+    scrollLocked.value = disableOutsidePointerEvents.value
+  }
+  else if (wasPresent) {
+    scrollLocked.value = false
+    // Opens afresh next time, as a remounted content would: from the first item, no search.
+    currentItemId.value = null
+    highlightedElement.value = undefined
+    searchRef.value = ''
+    resetTypeahead()
+    menuContext.contentHidden({ container: unrefElement(focusScopeRef) as HTMLElement | undefined, focusedBeforeShow })
+    focusedBeforeShow = null
+  }
+}, { immediate: true })
+
+/**
+ * The items of this menu, without those of a submenu rendered inside it (without a
+ * portal), which a submenu kept mounted while closed leaves in the document.
+ */
+function getOwnItems(event: KeyboardEvent) {
+  // `useArrowNavigation` only reads the items for these keys. Typeahead and every other key
+  // skip the query.
+  if (!ARROW_NAVIGATION_KEYS.includes(event.key))
+    return []
+  const content = contentElement.value
+  if (!content)
+    return []
+  const items = content.querySelectorAll<HTMLElement>('[data-reka-collection-item]:not([data-disabled])')
+  return Array.from(items).filter(item => item.closest('[data-reka-menu-content]') === content)
+}
 
 function onKeydownNavigation(event: KeyboardEvent) {
   const el = useArrowNavigation(
     event,
     (highlightedElement.value || getActiveElement()) as HTMLElement,
-    contentElement.value,
+    undefined,
     {
+      itemsArray: getOwnItems(event),
       loop: loop.value,
       arrowKeyOptions: 'vertical',
       dir: rootContext?.dir.value,
       focus: false,
-      attributeName: '[data-reka-collection-item]:not([data-disabled])',
     },
   )
   if (el) {
@@ -234,23 +313,36 @@ function handleKeyDown(event: KeyboardEvent) {
   const el = useArrowNavigation(
     event,
     getActiveElement() as HTMLElement,
-    contentElement.value,
+    undefined,
     {
+      itemsArray: getOwnItems(event),
       loop: loop.value,
       arrowKeyOptions: 'vertical',
       dir: rootContext?.dir.value,
       focus: true,
-      attributeName: '[data-reka-collection-item]:not([data-disabled])',
     },
   )
   if (el)
     return el?.focus()
 
-  // prevent "Space" taken account into handleTypeahead
-  if (event.code === 'Space')
-    return
-
   const collectionItems = rovingFocusGroupRef.value?.getItems() ?? []
+
+  // With `spaceExtendsTypeahead`, Space selects the item when no search is in progress;
+  // otherwise it's part of the search.
+  // Only on this menu's own items (or the content): other controls in it, and a submenu's
+  // key bubbling up, keep Space as is.
+  if (!props.spaceExtendsTypeahead) {
+    // prevent "Space" taken account into handleTypeahead
+    if (event.code === 'Space')
+      return
+  }
+  else if (event.key === ' ' || event.code === 'Space') {
+    const isOnItem = target === event.currentTarget || collectionItems.some(item => item.ref === target)
+    if (search.value === '' || !isKeyDownInside || !isOnItem)
+      return
+    // MenuItem skips Space during a search, so prevent the scroll here
+    event.preventDefault()
+  }
 
   if (isKeyDownInside) {
     if (event.key === 'Tab' && rootContext.modal.value)
@@ -333,8 +425,16 @@ provideMenuContentContext({
     else
       return false
   },
-  searchRef,
+  // Items skip Space while the filter has text or, with `spaceExtendsTypeahead`, a typeahead search is in progress.
+  searchRef: computed({ get: () => (props.spaceExtendsTypeahead && search.value) || searchRef.value, set: (value: string) => { searchRef.value = value } }),
   highlightedElement,
+  onItemElementChange: (isHighlighted, element, previous) => {
+    if (previous && itemHighlightFlags.get(previous) === isHighlighted)
+      itemHighlightFlags.delete(previous)
+    if (element)
+      itemHighlightFlags.set(element, isHighlighted)
+    isHighlighted.value = !!element && highlightedElement.value === element
+  },
   onKeydownNavigation,
   onKeydownEnter,
   filterElement,
@@ -351,14 +451,17 @@ provideMenuContentContext({
 
 <template>
   <FocusScope
+    ref="focusScopeRef"
     as-child
     :trapped="trapFocus"
+    :present="present"
     @mount-auto-focus="handleMountAutoFocus"
     @unmount-auto-focus="emits('closeAutoFocus', $event)"
   >
     <DismissableLayer
       as-child
       :disable-outside-pointer-events="disableOutsidePointerEvents"
+      :present="layerPresent ?? present"
       @escape-key-down="emits('escapeKeyDown', $event)"
       @pointer-down-outside="emits('pointerDownOutside', $event)"
       @focus-outside="emits('focusOutside', $event)"
@@ -381,6 +484,7 @@ provideMenuContentContext({
         <PopperContent
           :ref="forwardRef"
           scope="menu"
+          :present="present"
           role="menu"
           :as="as"
           :as-child="asChild"

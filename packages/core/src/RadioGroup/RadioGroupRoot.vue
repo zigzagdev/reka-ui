@@ -2,7 +2,7 @@
 import type { Ref } from 'vue'
 import type { PrimitiveProps } from '@/Primitive'
 import type { AcceptableValue, DataOrientation, Direction, FormFieldProps } from '@/shared/types'
-import { createContext, useDirection, useFormControl, useForwardExpose } from '@/shared'
+import { createRekaContext, useDirection, useFormControl, useForwardExpose } from '@/shared'
 
 export interface RadioGroupRootProps extends PrimitiveProps, FormFieldProps {
   /** The controlled value of the radio item to check. Can be binded as `v-model`. */
@@ -38,14 +38,16 @@ interface RadioGroupRootContext {
 }
 
 export const [injectRadioGroupRootContext, provideRadioGroupRootContext]
-  = createContext<RadioGroupRootContext>('RadioGroupRoot')
+  = createRekaContext<RadioGroupRootContext>('RadioGroupRoot')
 </script>
 
 <script setup lang="ts">
-import { useVModel } from '@vueuse/core'
 import { toRefs } from 'vue'
 import { Primitive } from '@/Primitive'
 import { RovingFocusGroup } from '@/RovingFocus'
+import { provideRovingFocusNoActiveItem } from '@/RovingFocus/RovingFocusGroup.vue'
+import { useAgentRegistration } from '@/shared/useAgentRegistration'
+import { useControllableModel } from '@/shared/useControllableModel'
 import { VisuallyHiddenInput } from '@/VisuallyHidden'
 
 const props = withDefaults(defineProps<RadioGroupRootProps>(), {
@@ -65,16 +67,13 @@ defineSlots<{
 }>()
 
 const { forwardRef, currentElement } = useForwardExpose()
-const modelValue = useVModel(props, 'modelValue', emits, {
-  defaultValue: props.defaultValue,
-  passive: (props.modelValue === undefined) as false,
-})
+const modelValue = useControllableModel<AcceptableValue | undefined>(props, emits, props.defaultValue)
 
 const { disabled, loop, orientation, name, required, dir: propDir } = toRefs(props)
 const dir = useDirection(propDir)
 const isFormControl = useFormControl(currentElement)
 
-provideRadioGroupRootContext({
+const agentContext = provideRadioGroupRootContext({
   modelValue,
   changeModelValue: (value) => {
     modelValue.value = value
@@ -85,6 +84,10 @@ provideRadioGroupRootContext({
   name: name?.value,
   required,
 })
+useAgentRegistration('radio-group', agentContext, props, currentElement)
+
+// A group with no value has no checked item.
+provideRovingFocusNoActiveItem(() => modelValue.value == null)
 </script>
 
 <template>

@@ -3,7 +3,7 @@ import type { Ref } from 'vue'
 import type { PrimitiveProps } from '@/Primitive'
 import type { Direction, FormFieldProps } from '@/shared/types'
 import { computed, ref, toRefs } from 'vue'
-import { createContext, useArrowNavigation, useDirection, useFormControl, useForwardExpose } from '@/shared'
+import { createRekaContext, useArrowNavigation, useDirection, useFormControl, useForwardExpose } from '@/shared'
 
 export type AcceptableInputValue = string | number | bigint | Record<string, any>
 
@@ -50,6 +50,7 @@ export interface TagsInputRootContext<T = AcceptableInputValue> {
   modelValue: Ref<Array<T>>
   onAddValue: (payload: string) => boolean
   onRemoveValue: (index: number) => void
+  onRemoveItem: (element: HTMLElement) => void
   onInputKeydown: (event: KeyboardEvent) => void
   selectedElement: Ref<HTMLElement | undefined>
   isInvalidInput: Ref<boolean>
@@ -65,7 +66,7 @@ export interface TagsInputRootContext<T = AcceptableInputValue> {
 }
 
 export const [injectTagsInputRootContext, provideTagsInputRootContext]
-  = createContext<TagsInputRootContext>('TagsInputRoot')
+  = createRekaContext<TagsInputRootContext>('TagsInputRoot')
 </script>
 
 <script setup lang="ts" generic="T extends AcceptableInputValue = string">
@@ -73,6 +74,7 @@ import { useFocusWithin, useVModel } from '@vueuse/core'
 import { isEqual } from 'ohash'
 import { useCollection } from '@/Collection'
 import { Primitive } from '@/Primitive'
+import { useAgentRegistration } from '@/shared/useAgentRegistration'
 import { VisuallyHiddenInput } from '@/VisuallyHidden'
 
 const props = withDefaults(defineProps<TagsInputRootProps<T>>(), {
@@ -103,7 +105,7 @@ const { forwardRef, currentElement } = useForwardExpose()
 const { focused } = useFocusWithin(currentElement)
 const isFormControl = useFormControl(currentElement)
 
-const { getItems, CollectionSlot } = useCollection({ isProvider: true })
+const { getItem, getItems, CollectionSlot } = useCollection({ isProvider: true })
 
 const selectedElement = ref<HTMLElement>()
 const isInvalidInput = ref(false)
@@ -118,7 +120,25 @@ function handleRemoveTag(index: number) {
   }
 }
 
-provideTagsInputRootContext({
+function handleRemoveItem(element: HTMLElement) {
+  const item = getItem(element)
+  if (!item)
+    return
+
+  const { tag, modelIndex } = item.value
+  const values = currentModelValue.value
+  if (Number.isInteger(modelIndex) && modelIndex >= 0 && modelIndex < values.length && isEqual(values[modelIndex], tag))
+    return handleRemoveTag(modelIndex)
+
+  // Without a matching index, equal tags are matched in render order, including disabled tags.
+  // A stale or wrong `modelIndex` falls back here, so the delete still removes an equal tag.
+  const matchingItems = getItems(true).filter(other => isEqual(other.value.tag, tag))
+  const occurrence = matchingItems.indexOf(item)
+  let match = 0
+  handleRemoveTag(values.findIndex(value => isEqual(value, tag) && match++ === occurrence))
+}
+
+const agentContext = provideTagsInputRootContext({
   modelValue,
   onAddValue: (_payload) => {
     const array = [...currentModelValue.value]
@@ -156,6 +176,7 @@ provideTagsInputRootContext({
     return false
   },
   onRemoveValue: handleRemoveTag,
+  onRemoveItem: handleRemoveItem,
   onInputKeydown: (event) => {
     // Don't navigate/select tags mid-composition, keys are used for IME candidate navigation
     if (event.isComposing)
@@ -173,9 +194,7 @@ provideTagsInputRootContext({
 
         if (selectedElement.value) {
           const index = collection.findIndex(i => i === selectedElement.value)
-          const selectedItem = getItems().find(i => i.ref === selectedElement.value)
-          const modelIndex = selectedItem ? modelValue.value.findIndex(v => isEqual(v, selectedItem.value)) : -1
-          handleRemoveTag(modelIndex)
+          handleRemoveItem(selectedElement.value)
           selectedElement.value = selectedElement.value === lastTag ? collection.at(index - 1) : collection.at(index + 1)
           event.preventDefault()
         }
@@ -185,8 +204,16 @@ provideTagsInputRootContext({
         }
         break
       }
+      // With a tag selected, Home and End go to the first and last tag.
+      // With none, they stay the input's own caret keys.
       case 'Home':
-      case 'End':
+      case 'End': {
+        if (selectedElement.value) {
+          selectedElement.value = event.key === 'Home' ? collection[0] : lastTag
+          event.preventDefault()
+        }
+        break
+      }
       case 'ArrowRight':
       case 'ArrowLeft': {
         const isArrowRight = (event.key === 'ArrowRight' && dir.value === 'ltr') || (event.key === 'ArrowLeft' && dir.value === 'rtl')
@@ -240,6 +267,7 @@ provideTagsInputRootContext({
   id,
   displayValue: props.displayValue as (value: AcceptableInputValue) => string,
 })
+useAgentRegistration('tags-input', agentContext, props, currentElement)
 </script>
 
 <template>

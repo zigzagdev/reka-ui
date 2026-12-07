@@ -59,7 +59,7 @@ export { context }
 </script>
 
 <script setup lang="ts">
-import { onKeyStroke } from '@vueuse/core'
+import { onKeyStroke, useEventListener } from '@vueuse/core'
 import {
   Primitive,
 } from '@/Primitive'
@@ -78,12 +78,23 @@ const props = withDefaults(defineProps<DismissableLayerProps & {
    * internal plumbing between primitives.
    */
   present?: boolean
+  /**
+   * Whether the layer is animating out. A leaving layer keeps blocking outside
+   * pointer events until it unmounts, but leaves the layer stack straight away,
+   * so the layer below takes Escape and outside interactions during the exit.
+   * Internal, like `present`.
+   */
+  exiting?: boolean
 }>(), {
   disableOutsidePointerEvents: false,
   present: true,
+  exiting: false,
 })
 
 const emits = defineEmits<DismissableLayerPrivateEmits>()
+
+// In the layer stack: present and not leaving.
+const isActive = computed(() => props.present && !props.exiting)
 
 const { forwardRef, currentElement: layerElement } = useForwardExpose()
 // `undefined` on the server, where there is no document to fall back to.
@@ -105,7 +116,12 @@ const isBodyPointerEventsDisabled = computed(() => {
 
 const isPointerEventsEnabled = computed(() => {
   const localLayers = Array.from(layers.value)
-  const [highestLayerWithOutsidePointerEventsDisabled] = [...context.layersWithOutsidePointerEventsDisabled].slice(-1)
+  // Not `.has(layer)`: a reactive `has` tracks each layer as a key and keeps it alive (#3465).
+  const layersWithOutsidePointerEventsDisabled = Array.from(context.layersWithOutsidePointerEventsDisabled)
+  // Take the highest blocking layer in stack order. A leaving layer still blocks
+  // the page but is out of the stack, so the layers left in it keep taking
+  // pointer events; a layer reopened while leaving goes back on top of the stack.
+  const [highestLayerWithOutsidePointerEventsDisabled] = localLayers.filter(layer => layersWithOutsidePointerEventsDisabled.includes(layer)).slice(-1)
   const highestLayerWithOutsidePointerEventsDisabledIndex = localLayers.indexOf(highestLayerWithOutsidePointerEventsDisabled)
 
   return index.value >= highestLayerWithOutsidePointerEventsDisabledIndex
@@ -121,34 +137,38 @@ const pointerDownOutside = usePointerDownOutside(async (event) => {
     branch?.contains(event.target as HTMLElement),
   )
 
-  if (!props.present || isPointerDownOnBranch)
+  if (!isActive.value || isPointerDownOnBranch)
     return
   emits('pointerDownOutside', event)
   emits('interactOutside', event)
   await nextTick()
   if (!event.defaultPrevented)
     emits('dismiss')
-}, layerElement, () => props.present, () => isPointerEventsEnabled.value)
+}, layerElement, () => isActive.value, () => isPointerEventsEnabled.value)
 
-const focusOutside = useFocusOutside((event) => {
+// A focus move during a touch press outside is handled after that press's deferred
+// `pointerDownOutside`, the order a mouse press produces (see `runAfterTouchPress`).
+const focusOutside = useFocusOutside(event => pointerDownOutside.runAfterTouchPress(() => {
   const isFocusInBranch = [...context.branches].some(branch =>
     branch?.contains(event.target as HTMLElement),
   )
 
-  if (!props.present || isFocusInBranch)
+  if (!isActive.value || isFocusInBranch)
     return
   emits('focusOutside', event)
   emits('interactOutside', event)
   if (!event.defaultPrevented)
     emits('dismiss')
-}, layerElement)
+}), layerElement)
+useEventListener(layerElement, 'focus', focusOutside.onFocusCapture, { capture: true })
+useEventListener(layerElement, 'blur', focusOutside.onBlurCapture, { capture: true })
 
 onKeyStroke('Escape', (event) => {
   // A layer that stays mounted while hidden (e.g. a Dialog with
   // `unmountOnHide: false`) is out of the layer stack, so its `index` is `-1`.
   // When no layer is visible (`size === 0`), `-1 === size - 1` would otherwise
   // make it look like the highest layer and emit `escapeKeyDown` / `dismiss`.
-  if (!props.present)
+  if (!isActive.value)
     return
   const isHighestLayer = index.value === layers.value.size - 1
   if (!isHighestLayer)
@@ -200,9 +220,9 @@ watch(
 // Kept separate from the pointer-events watch above so a
 // `disableOutsidePointerEvents` toggle alone never re-orders the stack.
 watch(
-  [layerElement, () => props.present],
-  ([element, present], _, onCleanup) => {
-    if (!element || !present)
+  [layerElement, isActive],
+  ([element, active], _, onCleanup) => {
+    if (!element || !active)
       return
     layers.value.add(element)
     onCleanup(() => {
@@ -235,8 +255,6 @@ watchEffect((cleanupFn) => {
           : 'none'
         : undefined,
     }"
-    @focus.capture="focusOutside.onFocusCapture"
-    @blur.capture="focusOutside.onBlurCapture"
     @pointerdown.capture="pointerDownOutside.onPointerDownCapture"
   >
     <slot />

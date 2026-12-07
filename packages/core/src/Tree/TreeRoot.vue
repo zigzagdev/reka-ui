@@ -1,7 +1,7 @@
 <script lang="ts">
 import type { Direction } from '@/shared/types'
-import { createContext, getActiveElement, useDirection, useSelectionBehavior, useTypeahead } from '@/shared'
-import { flatten } from './utils'
+import { createRekaContext, getActiveElement, useDirection, useSelectionBehavior, useTypeahead } from '@/shared'
+import { getDescendants } from './utils'
 
 export interface TreeRootProps<T = Record<string, any>, U extends Record<string, any> = Record<string, any>, M extends boolean = false> extends PrimitiveProps {
   /** The controlled value of the tree. Can be binded with `v-model`. */
@@ -42,8 +42,12 @@ export type TreeRootEmits<T = Record<string, any>, M extends boolean = false> = 
 interface TreeRootContext<T = Record<string, any>> {
   modelValue: Ref<T | T[]>
   selectedKeys: Ref<string[]>
+  /** The selected keys as a `Set`, so a lookup does not search every selected key */
+  selectedKeySet: Ref<Set<string>>
   onSelect: (val: T) => void
   expanded: Ref<string[]>
+  /** The expanded keys as a `Set`, so a lookup does not search every expanded key */
+  expandedKeys: Ref<Set<string>>
   onToggle: (val: T) => void
   items: Ref<T[]>
   expandedItems: Ref<T[]>
@@ -75,7 +79,7 @@ export type FlattenedItem<T> = {
   }
 }
 
-export const [injectTreeRootContext, provideTreeRootContext] = createContext<TreeRootContext<any>>('TreeRoot')
+export const [injectTreeRootContext, provideTreeRootContext] = createRekaContext<TreeRootContext<any>>('TreeRoot')
 </script>
 
 <script setup lang="ts" generic="T extends Record<string, any>, U extends Record<string, any>, M extends boolean = false">
@@ -86,6 +90,7 @@ import { createEventHook, useVModel } from '@vueuse/core'
 import { computed, nextTick, ref, toRefs } from 'vue'
 import { Primitive } from '@/Primitive'
 import { RovingFocusGroup } from '@/RovingFocus'
+import { provideRovingFocusNoActiveItem } from '@/RovingFocus/RovingFocusGroup.vue'
 import { MAP_KEY_TO_FOCUS_INTENT } from '@/RovingFocus/utils'
 
 const props = withDefaults(defineProps<TreeRootProps<T, U, M>>(), {
@@ -116,7 +121,11 @@ const modelValue = useVModel(props, 'modelValue', emits, {
   // @ts-expect-error idk
   defaultValue: props.defaultValue ?? (multiple.value ? [] : undefined),
   passive: true,
-  deep: true,
+  // Emit when the selection is changed in place (`push`, `splice`, a field of a selected item), without
+  // walking the selected items' own `children`: a selected item carries its whole subtree, and a full
+  // deep watch visits every node of it on each selection. One level reaches the fields of a single
+  // selected item, two the fields of each item in a selection array.
+  deep: (multiple.value ? 2 : 1) as unknown as boolean,
 }) as Ref<U | U[]>
 
 const expanded = useVModel(props, 'expanded', emits, {
@@ -135,11 +144,13 @@ const selectedKeys = computed(() => {
     return [props.getKey(modelValue.value as any ?? {})]
 })
 
-function flattenItems(items: T[], level: number = 1, parentItem?: T): FlattenedItem<T>[] {
+const selectedKeySet = computed(() => new Set(selectedKeys.value))
+
+function flattenItems(items: T[], expandedKeys: Set<string>, level: number = 1, parentItem?: T): FlattenedItem<T>[] {
   return items.reduce((acc: FlattenedItem<T>[], item: T, index: number) => {
     const key = props.getKey(item)
     const children = props.getChildren(item)
-    const isExpanded = expanded.value.includes(key)
+    const isExpanded = expandedKeys.has(key)
 
     const flattenedItem: FlattenedItem<T> = {
       _id: key,
@@ -158,16 +169,18 @@ function flattenItems(items: T[], level: number = 1, parentItem?: T): FlattenedI
     acc.push(flattenedItem)
 
     if (children && isExpanded)
-      acc.push(...flattenItems(children, level + 1, item))
+      acc.push(...flattenItems(children, expandedKeys, level + 1, item))
 
     return acc
   }, [])
 }
 
+// a Set, so the lookup for each item does not search every expanded key
+const expandedKeys = computed(() => new Set(expanded.value))
+
 const expandedItems = computed(() => {
   const items = props.items
-  const expandedKeys = expanded.value.map(i => i)
-  return flattenItems(items ?? [])
+  return flattenItems(items ?? [], expandedKeys.value)
 })
 
 /**
@@ -195,7 +208,7 @@ function handleKeydown(event: KeyboardEvent) {
   if (isVirtual.value) {
     virtualKeydownHook.trigger(event)
   }
-  else {
+  else if (event.key.length === 1) {
     const collections = rovingFocusGroupRef.value?.getItems() ?? []
     handleTypeaheadSearch(event.key, collections)
   }
@@ -240,6 +253,7 @@ function handleBubbleSelect(item: FlattenedItem<T>) {
 provideTreeRootContext({
   modelValue,
   selectedKeys,
+  selectedKeySet,
   onSelect: (val) => {
     const condition = (baseValue: U) => props.getKey(baseValue as any ?? {}) === props.getKey(val)
     const exist = props.multiple && Array.isArray(modelValue.value) ? modelValue.value?.findIndex(condition) !== -1 : undefined
@@ -255,20 +269,21 @@ provideTreeRootContext({
     }
 
     if (props.propagateSelect && props.multiple && Array.isArray(modelValue.value)) {
-      const children = flatten<U, any>(props.getChildren(val) ?? [])
+      const children = getDescendants(val, props.getChildren)
 
       if (exist) {
         // remove all child
         modelValue.value = [...modelValue.value]
-          .filter(i => !children.some(child => props.getKey(i as any ?? {}) === props.getKey(child as any)))
+          .filter(i => !children.some(child => props.getKey(i as any ?? {}) === props.getKey(child)))
       }
       else {
         // select all child
-        modelValue.value = [...modelValue.value, ...children]
+        modelValue.value = [...modelValue.value, ...children] as U[]
       }
     }
   },
   expanded,
+  expandedKeys,
   onToggle(val) {
     const children = val ? props.getChildren(val) : undefined
     if (!children)
@@ -295,6 +310,9 @@ provideTreeRootContext({
   virtualKeydownHook,
   handleMultipleReplace,
 })
+
+// Tree items are never active.
+provideRovingFocusNoActiveItem(() => true)
 </script>
 
 <template>

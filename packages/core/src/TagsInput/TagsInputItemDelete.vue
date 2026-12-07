@@ -1,8 +1,8 @@
 <script lang="ts">
 import type { PrimitiveProps } from '@/Primitive'
-import { isEqual } from 'ohash'
 import { computed } from 'vue'
 import { useForwardExpose } from '@/shared'
+import { useAgentItem } from '@/shared/useAgentRegistration'
 import { injectTagsInputItemContext } from './TagsInputItem.vue'
 import { injectTagsInputRootContext } from './TagsInputRoot.vue'
 
@@ -19,14 +19,14 @@ const props = withDefaults(defineProps<TagsInputItemDeleteProps>(), {
 useForwardExpose()
 const context = injectTagsInputRootContext()
 const itemContext = injectTagsInputItemContext()
+useAgentItem(context, itemContext, undefined, 'delete')
 
 const disabled = computed(() => itemContext.disabled?.value || context.disabled.value)
 
 function handleDelete() {
   if (disabled.value)
     return
-  const index = context.modelValue.value.findIndex(i => isEqual(i, itemContext.value.value))
-  context.onRemoveValue(index)
+  itemContext.onRemove()
 }
 </script>
 
@@ -34,7 +34,7 @@ function handleDelete() {
   <Primitive
     tabindex="-1"
     v-bind="props"
-    :aria-labelledby="itemContext.textId"
+    :aria-labelledby="$attrs['aria-label'] ? undefined : itemContext.textId"
     :aria-current="itemContext.isSelected.value"
     :data-state="itemContext.isSelected.value ? 'active' : 'inactive'"
     :data-disabled="disabled ? '' : undefined"

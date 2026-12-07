@@ -2,7 +2,7 @@
 import type { ComputedRef, Ref } from 'vue'
 import type { AcceptableValue, DataOrientation, Direction, FormFieldProps, SingleOrMultipleProps } from '../shared/types'
 import type { PrimitiveProps } from '@/Primitive'
-import { createContext, useDirection, useFormControl, useForwardExpose } from '@/shared'
+import { createRekaContext, useDirection, useFormControl, useForwardExpose } from '@/shared'
 import VisuallyHiddenInput from '@/VisuallyHidden/VisuallyHiddenInput.vue'
 
 export interface ToggleGroupRootProps<T = AcceptableValue | AcceptableValue[]>
@@ -35,13 +35,15 @@ interface ToggleGroupRootContext {
 }
 
 export const [injectToggleGroupRootContext, provideToggleGroupRootContext]
-  = createContext<ToggleGroupRootContext>('ToggleGroupRoot')
+  = createRekaContext<ToggleGroupRootContext>('ToggleGroupRoot')
 </script>
 
 <script setup lang="ts">
 import { toRefs } from 'vue'
 import { Primitive } from '@/Primitive'
 import { RovingFocusGroup } from '@/RovingFocus'
+import { provideRovingFocusNoActiveItem } from '@/RovingFocus/RovingFocusGroup.vue'
+import { useAgentRegistration } from '@/shared/useAgentRegistration'
 import { useSingleOrMultipleValue } from '@/shared/useSingleOrMultipleValue'
 
 const props = withDefaults(defineProps<ToggleGroupRootProps>(), {
@@ -65,7 +67,7 @@ const { forwardRef, currentElement } = useForwardExpose()
 const { modelValue, changeModelValue, isSingle } = useSingleOrMultipleValue(props, emits)
 const isFormControl = useFormControl(currentElement)
 
-provideToggleGroupRootContext({
+const agentContext = provideToggleGroupRootContext({
   isSingle,
   modelValue,
   changeModelValue,
@@ -75,6 +77,10 @@ provideToggleGroupRootContext({
   rovingFocus,
   disabled,
 })
+useAgentRegistration('toggle-group', agentContext, props, currentElement)
+
+// A group with no value has no pressed item. Without roving focus there is no group to tell.
+provideRovingFocusNoActiveItem(() => rovingFocus.value && (modelValue.value == null || (Array.isArray(modelValue.value) && modelValue.value.length === 0)))
 </script>
 
 <template>

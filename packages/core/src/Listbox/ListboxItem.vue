@@ -1,5 +1,5 @@
 <script lang="ts">
-import { createContext, handleAndDispatchCustomEvent, useForwardExpose, useId } from '@/shared'
+import { createRekaContext, handleAndDispatchCustomEvent, useForwardExpose, useId } from '@/shared'
 
 export interface ListboxItemProps<T = AcceptableValue> extends PrimitiveProps {
   /** The value given as data when submitted with a `name`. */
@@ -21,15 +21,17 @@ interface ListboxItemContext {
 }
 
 export const [injectListboxItemContext, provideListboxItemContext]
-  = createContext<ListboxItemContext>('ListboxItem')
+  = createRekaContext<ListboxItemContext>('ListboxItem')
 </script>
 
 <script setup lang="ts"  generic="T extends AcceptableValue = AcceptableValue">
 import type { Ref } from 'vue'
 import type { PrimitiveProps } from '..'
 import type { AcceptableValue } from '@/shared/types'
-import { computed, onBeforeUnmount } from 'vue'
+import { computed, onBeforeUnmount, onScopeDispose } from 'vue'
 import { useCollection } from '@/Collection'
+import { useSelectorKey } from '@/shared/createKeyedSelector'
+import { useAgentItem } from '@/shared/useAgentRegistration'
 import { Primitive } from '..'
 import { injectListboxRootContext } from './ListboxRoot.vue'
 import { valueComparator } from './utils'
@@ -50,9 +52,22 @@ const id = useId(undefined, 'reka-listbox-item')
 const { CollectionItem } = useCollection()
 const { forwardRef, currentElement } = useForwardExpose()
 const rootContext = injectListboxRootContext()
+useAgentItem(rootContext, props, currentElement)
 
-const isHighlighted = computed(() => currentElement.value != null && currentElement.value === rootContext.highlightedElement.value)
-const isSelected = computed(() => valueComparator(rootContext.modelValue.value, props.value, rootContext.by))
+// Read from the root's keyed selector (one cell per item element) rather than compared against
+// `highlightedElement`: a highlight move then notifies the two items it flips, not every item.
+// A context without the selector (a hand-made one) compares against the shared ref.
+const isHighlighted = computed(rootContext.highlight
+  ? useSelectorKey(rootContext.highlight, () => currentElement.value)
+  : () => currentElement.value != null && currentElement.value === rootContext.highlightedElement.value)
+// Likewise for the selection: the root's selector notifies the items that entered or left it.
+const selection = rootContext.selection
+const selectionHold = selection?.createHold()
+if (selectionHold)
+  onScopeDispose(() => selectionHold.release())
+const isSelected = computed(() => selection
+  ? selection.isSelected(props.value, selectionHold)
+  : valueComparator(rootContext.modelValue.value, props.value, rootContext.by))
 
 const disabled = computed(() => rootContext.disabled.value || props.disabled)
 
@@ -69,8 +84,7 @@ async function handleSelect(ev: SelectEvent<T>) {
     return
 
   if (!disabled.value && ev) {
-    rootContext.onValueChange(props.value)
-    rootContext.changeHighlight(currentElement.value)
+    rootContext.onSelection(currentElement.value, () => rootContext.onValueChange(props.value))
   }
 }
 
@@ -94,6 +108,7 @@ provideListboxItemContext({
       role="option"
       :tabindex="rootContext.focusable.value ? isHighlighted ? '0' : '-1' : -1"
       :aria-selected="isSelected"
+      :aria-disabled="disabled || undefined"
       :as="as"
       :as-child="asChild"
       :disabled="disabled ? '' : undefined"

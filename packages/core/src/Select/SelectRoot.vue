@@ -2,7 +2,7 @@
 import type { Ref } from 'vue'
 import type { AcceptableValue, Direction, FormFieldProps } from '@/shared/types'
 import { useCollection } from '@/Collection'
-import { createContext, defineReactiveIds, isNullish, useDirection, useFormControl } from '@/shared'
+import { createRekaContext, defineReactiveIds, isNullish, useDirection, useFormControl } from '@/shared'
 import { compare, valueComparator } from './utils'
 
 export interface SelectRootProps<T = AcceptableValue> extends FormFieldProps {
@@ -59,16 +59,17 @@ export interface SelectRootContext<T> {
 }
 
 export const [injectSelectRootContext, provideSelectRootContext]
-  = createContext<SelectRootContext<AcceptableValue>>('SelectRoot')
+  = createRekaContext<SelectRootContext<AcceptableValue>>('SelectRoot')
 
 interface SelectOption { value: any, disabled?: boolean, textContent: string }
 </script>
 
 <script setup lang="ts" generic="T extends AcceptableValue = AcceptableValue">
 import { useVModel } from '@vueuse/core'
-import { computed, ref, toRefs, watch } from 'vue'
+import { computed, ref, toRaw, toRefs, watch } from 'vue'
 import { injectFieldRootContext } from '@/Field'
 import { PopperRoot } from '@/Popper'
+import { useAgentRegistration } from '@/shared/useAgentRegistration'
 import BubbleSelect from './BubbleSelect.vue'
 
 defineOptions({
@@ -148,17 +149,27 @@ const dir = useDirection(propDir)
 
 const isFormControl = useFormControl(triggerElement)
 const optionsSet = ref<Set<SelectOption>>(new Set())
+const bubbleSelect = ref<{ selectElement?: HTMLElement }>()
 
 // The native `select` only associates the correct default value if the corresponding
 // `option` is rendered as a child **at the same time** as itself.
 // Because it might take a few renders for our items to gather the information to build
 // the native `option`(s), we generate a key on the `select` to make sure Vue re-builds it
-// each time the options change.
+// each time the options change. It also changes with `multiple`, as the two modes bind
+// the selection differently (`value` vs `option.selected`).
 const nativeSelectKey = computed(() => {
-  return Array.from(optionsSet.value)
+  return `${multiple.value ? 'multiple' : 'single'}:${Array.from(optionsSet.value)
     .map(option => option.value)
-    .join(';')
+    .join(';')}`
 })
+
+// Switching `multiple` rebuilds the native select (see `nativeSelectKey`), and the new one's
+// watcher starts at the new value. When the value changed in that same update, the form is
+// notified here, once the new select and its options are rendered.
+watch([multiple, modelValue], ([isMultiple, value], [wasMultiple, previousValue]) => {
+  if (isMultiple !== wasMultiple && value !== previousValue)
+    bubbleSelect.value?.selectElement?.dispatchEvent(new Event('change', { bubbles: true }))
+}, { flush: 'post' })
 
 function handleValueChange(value: T) {
   let nextValue: T | T[]
@@ -183,12 +194,47 @@ function handleValueChange(value: T) {
   fieldContext?.handleControlInput({ value: nextValue })
 }
 
-function getOption(value: SelectOption['value']) {
-  return Array.from(optionsSet.value)
-    .find(option => valueComparator(value, option.value, props.by))
+// Every item looks its option up when it mounts and when it unmounts, so the lookup must not
+// walk the whole set: that made mounting a list quadratic in its length. The options with a
+// primitive value are also kept by that value, and a value that can only match itself is
+// looked up there. Any other value goes through the comparator, option by option.
+const optionIndex = new Map<unknown, SelectOption>()
+
+function isPrimitive(value: SelectOption['value']) {
+  return value === null || typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint'
 }
 
-provideSelectRootContext(defineReactiveIds({
+/**
+ * Whether `valueComparator` can match `value` to that same value only. A string is compared
+ * with `===` before `by` is read. Without `by`, the other primitives are compared by a
+ * serialized form no other value has.
+ */
+function matchesItselfOnly(value: SelectOption['value']) {
+  return typeof value === 'string' || (props.by === undefined && isPrimitive(value))
+}
+
+function getOption(value: SelectOption['value']) {
+  if (value === undefined)
+    return undefined
+  if (matchesItselfOnly(value)) {
+    const option = optionIndex.get(value)
+    // The set is on the root context, so an option deleted from it directly is no match
+    return option && toRaw(optionsSet.value).has(option) ? option : undefined
+  }
+  for (const option of optionsSet.value) {
+    if (valueComparator(value, option.value, props.by))
+      return option
+  }
+}
+
+function removeOption(option: SelectOption) {
+  const rawOption = toRaw(option)
+  optionsSet.value.delete(rawOption)
+  if (optionIndex.get(rawOption.value) === rawOption)
+    optionIndex.delete(rawOption.value)
+}
+
+const agentContext = provideSelectRootContext(defineReactiveIds({
   triggerElement,
   onTriggerChange: (node) => {
     triggerElement.value = node
@@ -217,19 +263,20 @@ provideSelectRootContext(defineReactiveIds({
   optionsSet,
   onOptionAdd: (option) => {
     const existingOption = getOption(option.value)
-    if (existingOption) {
-      optionsSet.value.delete(existingOption)
-    }
+    if (existingOption)
+      removeOption(existingOption)
 
     optionsSet.value.add(option)
+    if (isPrimitive(option.value))
+      optionIndex.set(option.value, toRaw(option))
   },
   onOptionRemove: (option) => {
     const existingOption = getOption(option.value)
-    if (existingOption) {
-      optionsSet.value.delete(existingOption)
-    }
+    if (existingOption)
+      removeOption(existingOption)
   },
 }, ['contentId']))
+useAgentRegistration('select', agentContext, props)
 </script>
 
 <template>
@@ -242,6 +289,7 @@ provideSelectRootContext(defineReactiveIds({
     <BubbleSelect
       v-if="isFormControl && resolvedName"
       :key="nativeSelectKey"
+      ref="bubbleSelect"
       aria-hidden="true"
       tabindex="-1"
       :multiple="multiple"
@@ -254,11 +302,13 @@ provideSelectRootContext(defineReactiveIds({
       <option
         v-if="isNullish(modelValue)"
         :value="nullableValue"
+        selected
       />
       <option
         v-for="option in Array.from(optionsSet)"
         :key="option.value ?? ''"
         v-bind="option"
+        :selected="multiple ? valueComparator(modelValue, option.value, by) : undefined"
       />
     </BubbleSelect>
   </PopperRoot>

@@ -131,8 +131,16 @@ export default defineConfig({
             link: '/docs/guides/virtualization',
           },
           {
+            text: `Vapor Mode ${BadgeHTML('Experimental')}`,
+            link: '/docs/guides/vapor',
+          },
+          {
             text: `Migration ${BadgeHTML('New')}`,
             link: '/docs/guides/migration',
+          },
+          {
+            text: `Agents & WebMCP ${BadgeHTML('New')}`,
+            link: '/docs/guides/agents',
           },
 
           { text: `llms.txt ${BadgeHTML('New')}`, link: '/llms.txt' },
@@ -158,6 +166,7 @@ export default defineConfig({
               { text: 'Radio Group', link: '/docs/components/radio-group' },
               { text: `Rating ${BadgeHTML('Alpha', true)}`, link: '/docs/components/rating' },
               { text: 'Select', link: '/docs/components/select' },
+              { text: 'Slider Area', link: '/docs/components/slider-area' },
               { text: 'Slider', link: '/docs/components/slider' },
               { text: 'Switch', link: '/docs/components/switch' },
               { text: `Tag Group ${BadgeHTML('Alpha', true)}`, link: '/docs/components/tag-group' },
@@ -239,6 +248,7 @@ export default defineConfig({
               { text: 'Alert Dialog', link: '/docs/components/alert-dialog' },
               { text: 'Aspect Ratio', link: '/docs/components/aspect-ratio' },
               { text: 'Avatar', link: '/docs/components/avatar' },
+              { text: `Carousel ${BadgeHTML('Alpha', true)}`, link: '/docs/components/carousel' },
               { text: 'Collapsible', link: '/docs/components/collapsible' },
               { text: 'Context Menu', link: '/docs/components/context-menu' },
               { text: 'Dialog', link: '/docs/components/dialog' },
@@ -277,6 +287,7 @@ export default defineConfig({
             text: 'Component',
             items: [
               { text: 'Config Provider', link: '/docs/utilities/config-provider' },
+              { text: 'Dismissable Layer Branch', link: '/docs/utilities/dismissable-layer' },
               { text: 'Focus Scope', link: '/docs/utilities/focus-scope' },
               { text: 'Presence', link: '/docs/utilities/presence' },
               { text: 'Primitive', link: '/docs/utilities/primitive' },

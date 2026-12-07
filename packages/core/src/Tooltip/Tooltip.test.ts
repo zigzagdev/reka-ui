@@ -2,7 +2,7 @@ import type { VueWrapper } from '@vue/test-utils'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { axe } from 'vitest-axe'
-import { defineComponent, h, ref } from 'vue'
+import { defineComponent, h, KeepAlive, nextTick, ref } from 'vue'
 import { injectPopperRootContext } from '@/Popper'
 import Tooltip from './stories/_Tooltip.vue'
 import TooltipContent from './TooltipContent.vue'
@@ -333,6 +333,34 @@ describe('given stacked tooltips whose content covers another trigger', () => {
   })
 })
 
+describe('given a controlled tooltip whose trigger is pressed', () => {
+  function mountControlled(open: boolean) {
+    const onUpdateOpen = vi.fn()
+    const wrapper = mount(() => h(TooltipProvider, () => h(
+      TooltipRoot,
+      { 'open': open, 'onUpdate:open': onUpdateOpen },
+      () => h(TooltipTrigger, () => 'trigger'),
+    )), { attachTo: document.body })
+    return { wrapper, onUpdateOpen }
+  }
+
+  it('should close the tooltip when it is open', async () => {
+    const { wrapper, onUpdateOpen } = mountControlled(true)
+    await wrapper.get('button').trigger('pointerdown')
+
+    expect(onUpdateOpen).toHaveBeenCalledExactlyOnceWith(false)
+    wrapper.unmount()
+  })
+
+  it('should not emit update:open when it is already closed', async () => {
+    const { wrapper, onUpdateOpen } = mountControlled(false)
+    await wrapper.get('button').trigger('pointerdown')
+
+    expect(onUpdateOpen).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
+
 describe('given a tooltip trigger inside a form', () => {
   function mountInForm(triggerProps: Record<string, unknown> = {}) {
     const onSubmit = vi.fn((event: Event) => event.preventDefault())
@@ -390,5 +418,120 @@ describe('given a tooltip trigger inside a form', () => {
     const { trigger } = mountInForm({ as: 'span' })
 
     expect(trigger.attributes('type')).toBeUndefined()
+  })
+})
+
+describe('given a Tooltip trigger that unmounts while it is pressed', () => {
+  it('should remove its document pointerup listener', async () => {
+    const wrapper = mount(
+      () => h(TooltipProvider, null, () => h(TooltipRoot, null, () => h(TooltipTrigger, null, () => 'trigger'))),
+      { attachTo: document.body },
+    )
+    const addSpy = vi.spyOn(document, 'addEventListener')
+    const removeSpy = vi.spyOn(document, 'removeEventListener')
+
+    await wrapper.find('button').trigger('pointerdown')
+    const [, listener] = addSpy.mock.calls.find(([type]) => type === 'pointerup')!
+    wrapper.unmount()
+
+    expect(removeSpy).toHaveBeenCalledWith('pointerup', listener)
+    addSpy.mockRestore()
+    removeSpy.mockRestore()
+  })
+})
+
+describe('given a tooltip waiting to open in a KeepAlive page', () => {
+  it('does not open once the page is deactivated', async () => {
+    const onUpdateOpen = vi.fn()
+    const onPage = ref(true)
+    const Page = defineComponent({
+      name: 'Page',
+      setup: () => () => h(TooltipProvider, { delayDuration: 50 }, () => h(TooltipRoot, { 'onUpdate:open': onUpdateOpen }, () =>
+        h(TooltipTrigger, () => 'trigger'))),
+    })
+    const wrapper = mount(defineComponent({
+      setup: () => () => h(KeepAlive, null, () => onPage.value ? h(Page) : h('p', 'other page')),
+    }), { attachTo: document.body })
+
+    await wrapper.find('button').trigger('pointermove', { pointerType: 'mouse' })
+    onPage.value = false
+    await nextTick()
+    await new Promise(resolve => setTimeout(resolve, 100))
+
+    expect(onUpdateOpen).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})
+
+describe('given an open Tooltip whose ariaLabel prop is removed and set again', () => {
+  let wrapper: VueWrapper | undefined
+  afterEach(async () => {
+    wrapper?.unmount()
+    wrapper = undefined
+    await flushPromises()
+    document.body.innerHTML = ''
+  })
+
+  it('should take the ariaLabel prop again after it was removed', async () => {
+    const ariaLabel = ref<string | undefined>('a')
+    wrapper = mount(() => h(TooltipProvider, () => h(TooltipRoot, null, () => [
+      h(TooltipTrigger, () => 'trigger'),
+      h(TooltipPortal, () => h(TooltipContent, { ariaLabel: ariaLabel.value }, () => 'Copy')),
+    ])), { attachTo: document.body })
+    await wrapper.find('button').trigger('focus')
+    await flushPromises()
+    const label = () => document.querySelector('[role="tooltip"]')!
+    expect(label().textContent).toBe('a')
+
+    ariaLabel.value = undefined
+    await flushPromises()
+    expect(label().textContent).toBe('Copy')
+
+    ariaLabel.value = 'b'
+    await flushPromises()
+    expect(label().textContent).toBe('b')
+  })
+
+  it('should label with the content text alone after the ariaLabel prop is removed, open or reopened', async () => {
+    const ariaLabel = ref<string | undefined>('a')
+    wrapper = mount(() => h(TooltipProvider, () => h(TooltipRoot, null, () => [
+      h(TooltipTrigger, () => 'trigger'),
+      h(TooltipPortal, () => h(TooltipContent, { ariaLabel: ariaLabel.value }, () => 'Copy')),
+    ])), { attachTo: document.body })
+    const label = () => document.querySelector('[role="tooltip"]')!
+    await wrapper.find('button').trigger('focus')
+    await flushPromises()
+    expect(label().textContent).toBe('a')
+
+    ariaLabel.value = undefined
+    await flushPromises()
+    expect(label().textContent).toBe('Copy')
+
+    await wrapper.find('button').trigger('blur')
+    await flushPromises()
+    expect(document.querySelector('[role="tooltip"]')).toBeNull()
+    await wrapper.find('button').trigger('focus')
+    await flushPromises()
+    expect(label().textContent).toBe('Copy')
+  })
+
+  it('should label with the content text alone when reopened after the ariaLabel prop was removed while closed', async () => {
+    const ariaLabel = ref<string | undefined>('a')
+    wrapper = mount(() => h(TooltipProvider, () => h(TooltipRoot, null, () => [
+      h(TooltipTrigger, () => 'trigger'),
+      h(TooltipPortal, () => h(TooltipContent, { ariaLabel: ariaLabel.value }, () => 'Copy')),
+    ])), { attachTo: document.body })
+    const label = () => document.querySelector('[role="tooltip"]')!
+    await wrapper.find('button').trigger('focus')
+    await flushPromises()
+    expect(label().textContent).toBe('a')
+
+    await wrapper.find('button').trigger('blur')
+    await flushPromises()
+    ariaLabel.value = undefined
+    await flushPromises()
+    await wrapper.find('button').trigger('focus')
+    await flushPromises()
+    expect(label().textContent).toBe('Copy')
   })
 })

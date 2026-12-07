@@ -4,7 +4,7 @@ import { renderToString } from '@vue/server-renderer'
 import { mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { axe } from 'vitest-axe'
-import { createSSRApp, defineComponent, h, nextTick } from 'vue'
+import { createSSRApp, defineComponent, h, nextTick, ref } from 'vue'
 import { ConfigProvider } from '@/ConfigProvider'
 import {
   AccordionContent,
@@ -286,5 +286,94 @@ describe('given a multiple Accordion', () => {
         expect(document.body.innerHTML).toContain(contentOne?.innerHTML)
       })
     })
+  })
+})
+
+describe('given an Accordion with closed items', () => {
+  const Fixture = defineComponent({
+    props: { type: { type: String as () => 'single' | 'multiple', required: true } },
+    setup(props) {
+      return () => h(AccordionRoot, { type: props.type, collapsible: true }, () =>
+        Array.from({ length: 10 }, (_, i) =>
+          h(AccordionItem, { key: i, value: `item-${i}` }, () => [
+            h(AccordionHeader, () => h(AccordionTrigger, { 'data-testid': `trigger-${i}` }, () => `Trigger ${i}`)),
+            h(AccordionContent, { 'data-testid': `content-${i}` }, () => `Content ${i}`),
+          ])))
+    },
+  })
+
+  let wrapper: VueWrapper | undefined
+  let measured: (id?: string) => number
+
+  beforeEach(() => {
+    const spy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+    spy.mockImplementation(function (this: HTMLElement) {
+      const rect = this.hasAttribute('hidden') ? { width: 0, height: 0 } : { width: 200, height: 120 }
+      return { ...rect, x: 0, y: 0, top: 0, left: 0, right: rect.width, bottom: rect.height, toJSON: () => rect } as DOMRect
+    })
+    // Calls made on the content elements (or the one with `id`), which is what the measurement reads.
+    measured = (id = 'content') => spy.mock.contexts.filter(el => (el as HTMLElement).dataset.testid?.startsWith(id)).length
+  })
+
+  afterEach(() => {
+    wrapper?.unmount()
+    wrapper = undefined
+    vi.restoreAllMocks()
+  })
+
+  const settle = async () => {
+    for (let i = 0; i < 4; i++)
+      await nextTick()
+  }
+
+  it.each(['single', 'multiple'] as const)('does not measure the closed items on mount (%s)', async (type) => {
+    wrapper = mount(Fixture, { props: { type }, attachTo: document.body })
+    await settle()
+
+    expect(measured()).toBe(0)
+  })
+
+  it.each(['single', 'multiple'] as const)('sets the size variables of an item when it opens (%s)', async (type) => {
+    wrapper = mount(Fixture, { props: { type }, attachTo: document.body })
+    await settle()
+
+    await wrapper.find('[data-testid="trigger-3"]').trigger('click')
+    await settle()
+
+    const content = wrapper.find<HTMLElement>('[data-testid="content-3"]').element
+    expect(content.style.getPropertyValue('--reka-collapsible-content-height')).toBe('120px')
+    expect(content.style.getPropertyValue('--reka-collapsible-content-width')).toBe('200px')
+    expect(measured('content-3')).toBeGreaterThan(0)
+    expect(measured()).toBe(measured('content-3'))
+  })
+})
+
+describe('given a parent that starts undefined and refuses to collapse the open item', () => {
+  it('keeps the item open', async () => {
+    const value = ref<string | undefined>(undefined)
+    const wrapper = mount(defineComponent({
+      setup: () => () => h(AccordionRoot, {
+        'type': 'single',
+        'collapsible': true,
+        'modelValue': value.value,
+        'onUpdate:modelValue': (v: string | string[] | undefined) => {
+          if (typeof v === 'string')
+            value.value = v
+        },
+      }, () => ['a', 'b'].map(item => h(AccordionItem, { key: item, value: item }, () => [
+        h(AccordionHeader, null, () => h(AccordionTrigger, null, () => item)),
+        h(AccordionContent, null, () => item),
+      ]))),
+    }), { attachTo: document.body })
+    const triggers = wrapper.findAll('button')
+    await triggers[0].trigger('click')
+    await triggers[0].trigger('click')
+    expect(value.value).toBe('a')
+    expect(triggers.map(t => t.attributes('data-state'))).toEqual(['open', 'closed'])
+
+    await triggers[1].trigger('click')
+    expect(value.value).toBe('b')
+    expect(triggers.map(t => t.attributes('data-state'))).toEqual(['closed', 'open'])
+    wrapper.unmount()
   })
 })

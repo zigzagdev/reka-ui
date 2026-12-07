@@ -8,9 +8,9 @@ import type { Formatter } from '@/shared'
 import type { DateStep, HourCycle, SegmentPart, SegmentValueObj, TimeValue } from '@/shared/date'
 import type { TimeRange } from '@/shared/date/types'
 import type { Direction, FormFieldProps } from '@/shared/types'
-import { getLocalTimeZone, Time, toCalendarDateTime, today } from '@internationalized/date'
+import { getLocalTimeZone, isSameDay, Time, toCalendarDateTime, today } from '@internationalized/date'
 import { areAllDaysBetweenValid, isBefore, isBeforeOrSame } from '@/date'
-import { createContext, isNullish, useDateFormatter, useDirection, useKbd, useLocale } from '@/shared'
+import { createRekaContext, isNullish, useDateFormatter, useDirection, useKbd, useLocale } from '@/shared'
 import {
   createContent,
   getDefaultTime,
@@ -24,6 +24,7 @@ import {
 
   syncTimeSegmentValues,
 
+  useFieldSegmentElements,
   useSegmentNavigation,
 } from '@/shared/date'
 
@@ -78,6 +79,18 @@ export interface TimeRangeFieldRootProps extends PrimitiveProps, FormFieldProps 
   dir?: Direction
   /** A function that returns whether or not a time is unavailable */
   isTimeUnavailable?: Matcher
+  /**
+   * Whether a range whose end is earlier than its start is allowed, for a daily window that wraps
+   * past midnight such as `22:00` to `06:00`.
+   *
+   * Wrapping only applies when both values fall on the same calendar day, which is always the case
+   * for `Time` values. When the values carry a date and the end is on an earlier day than the start,
+   * the range stays invalid.
+   *
+   * `minValue` and `maxValue` still bound the start and the end separately, so they cannot describe
+   * a window that crosses midnight.
+   */
+  allowWrap?: boolean
 }
 
 export type TimeRangeFieldRootEmits = {
@@ -88,7 +101,7 @@ export type TimeRangeFieldRootEmits = {
 }
 
 export const [injectTimeRangeFieldRootContext, provideTimeRangeFieldRootContext]
-  = createContext<TimeRangeFieldRootContext>('TimeRangeFieldRoot')
+  = createRekaContext<TimeRangeFieldRootContext>('TimeRangeFieldRoot')
 
 function convertValue(value: TimeValue, date: DateValue = today(getLocalTimeZone())) {
   if (value && 'day' in value) {
@@ -101,8 +114,8 @@ function convertValue(value: TimeValue, date: DateValue = today(getLocalTimeZone
 
 <script setup lang="ts">
 import { useVModel } from '@vueuse/core'
-import { computed, nextTick, onMounted, ref, toRefs, watch } from 'vue'
-import { Primitive, usePrimitiveElement } from '@/Primitive'
+import { computed, ref, toRefs, watch } from 'vue'
+import { Primitive } from '@/Primitive'
 import { VisuallyHidden } from '@/VisuallyHidden'
 
 defineOptions({
@@ -115,6 +128,7 @@ const props = withDefaults(defineProps<TimeRangeFieldRootProps>(), {
   readonly: false,
   placeholder: undefined,
   isTimeUnavailable: undefined,
+  allowWrap: false,
 })
 const emits = defineEmits<TimeRangeFieldRootEmits>()
 defineSlots<{
@@ -135,18 +149,12 @@ const dir = useDirection(propDir)
 const formatter = useDateFormatter(locale.value, {
   hourCycle: normalizeHourCycle(props.hourCycle),
 })
-const { primitiveElement, currentElement: parentElement }
-  = usePrimitiveElement()
-const segmentElements = ref<Set<HTMLElement>>(new Set())
+const { syncRoot, segmentElements } = useFieldSegmentElements(locale, getTimeFieldSegmentElements)
 
 const step = computed(() => normalizeDateStep(props))
 
 const convertedMinValue = computed(() => minValue.value ? convertValue(minValue.value) : undefined)
 const convertedMaxValue = computed(() => maxValue.value ? convertValue(maxValue.value) : undefined)
-
-onMounted(() => {
-  getTimeFieldSegmentElements(parentElement.value).forEach(item => segmentElements.value.add(item as HTMLElement))
-})
 
 const modelValue = useVModel(props, 'modelValue', emits, {
   defaultValue: defaultValue.value ?? { start: undefined, end: undefined },
@@ -201,10 +209,16 @@ const isInvalid = computed(() => {
     end: convertValue(modelValue.value.end),
   }
 
-  if (!isBeforeOrSame(convertedModelValue.start, convertedModelValue.end))
+  const wraps = !isBeforeOrSame(convertedModelValue.start, convertedModelValue.end)
+
+  // Only a time-of-day wrap within the same calendar day is allowed. `Time` values are converted
+  // to today, so they always qualify; date-carrying values on different days stay invalid.
+  if (wraps && !(props.allowWrap && isSameDay(convertedModelValue.start, convertedModelValue.end)))
     return true
 
-  if (propsIsTimeUnavailable.value !== undefined) {
+  // `areAllDaysBetweenValid` walks forward from start to end, so it has nothing to walk
+  // over once the range wraps past midnight.
+  if (!wraps && propsIsTimeUnavailable.value !== undefined) {
     const allValid = areAllDaysBetweenValid(
       convertedModelValue.start,
       convertedModelValue.end,
@@ -356,15 +370,8 @@ watch([convertedStartValue, locale], ([_startValue]) => {
 })
 
 watch(locale, (value) => {
-  if (formatter.getLocale() !== value) {
+  if (formatter.getLocale() !== value)
     formatter.setLocale(value)
-    // Locale changed, so we need to clear the segment elements and re-get them (different order)
-    // Get the focusable elements again on the next tick
-    nextTick(() => {
-      segmentElements.value.clear()
-      getTimeFieldSegmentElements(parentElement.value).forEach(item => segmentElements.value.add(item as HTMLElement))
-    })
-  }
 })
 
 watch(convertedModelValue, (_modelValue) => {
@@ -436,13 +443,16 @@ defineExpose({
 <template>
   <Primitive
     v-bind="$attrs"
-    ref="primitiveElement"
+    :as="as"
+    :as-child="asChild"
     role="group"
     :aria-disabled="disabled ? true : undefined"
     :data-disabled="disabled ? '' : undefined"
     :data-readonly="readonly ? '' : undefined"
     :data-invalid="isInvalid ? '' : undefined"
     :dir="dir"
+    @vue:mounted="syncRoot"
+    @vue:updated="syncRoot"
     @keydown.left.right="handleKeydown"
   >
     <slot

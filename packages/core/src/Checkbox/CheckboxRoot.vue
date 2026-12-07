@@ -3,8 +3,8 @@ import type { Ref } from 'vue'
 import type { CheckedState } from './utils'
 import type { PrimitiveProps } from '@/Primitive'
 import type { AcceptableValue, FormFieldProps } from '@/shared/types'
-import { useVModel } from '@vueuse/core'
-import { createContext, isNullish, isValueEqualOrExist, useFormControl, useForwardExpose, useForwardScopeId } from '@/shared'
+import { createRekaContext, disabledAttr, isNullish, isValueEqualOrExist, useFormControl, useForwardExpose, useForwardScopeId, useId } from '@/shared'
+import { useControllableModel } from '@/shared/useControllableModel'
 import { injectCheckboxGroupRootContext } from './CheckboxGroupRoot.vue'
 
 export interface CheckboxRootProps<TrueValue = boolean, FalseValue = TrueValue> extends PrimitiveProps, FormFieldProps {
@@ -14,6 +14,12 @@ export interface CheckboxRootProps<TrueValue = boolean, FalseValue = TrueValue> 
   modelValue?: NoInfer<TrueValue | FalseValue> | 'indeterminate' | null
   /** When `true`, prevents the user from interacting with the checkbox */
   disabled?: boolean
+  /**
+   * When `true` inside a `CheckboxGroupRoot`, the checkbox controls the values listed in the
+   * group's `allValues`: it shows their combined state and checks or unchecks them all.
+   * Disabled checkboxes keep their value. A parent checkbox doesn't submit a value of its own.
+   */
+  parent?: boolean
   /**
    * The value given as data when submitted with a `name`.
    *  @defaultValue "on"
@@ -42,17 +48,20 @@ interface CheckboxRootContext {
 }
 
 export const [injectCheckboxRootContext, provideCheckboxRootContext]
-  = createContext<CheckboxRootContext>('CheckboxRoot')
+  = createRekaContext<CheckboxRootContext>('CheckboxRoot')
+
+// Ids for checkboxes whose group gets `allValues` after they mount.
+let lateIdCount = 0
 </script>
 
 <script setup lang="ts" generic="TrueValue = true, FalseValue = false">
 import { isEqual } from 'ohash'
-import { computed, onBeforeUnmount, onMounted, useAttrs, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, shallowRef, useAttrs, watch } from 'vue'
 import { injectFieldRootContext } from '@/Field'
 import { Primitive } from '@/Primitive'
-import { RovingFocusItem } from '@/RovingFocus'
+import { useAgentRegistration } from '@/shared/useAgentRegistration'
 import { VisuallyHiddenInput } from '@/VisuallyHidden'
-import { getState, isIndeterminate } from './utils'
+import { getParentState, getParentToggleValue, getState, isIndeterminate } from './utils'
 
 defineOptions({
   inheritAttrs: false,
@@ -79,21 +88,25 @@ defineSlots<{
 const { forwardRef, currentElement } = useForwardExpose()
 
 const checkboxGroupContext = injectCheckboxGroupRootContext(null)
+// A parent checkbox only means something inside a group.
+const isParent = computed(() => Boolean(checkboxGroupContext && props.parent))
+// While the group has `allValues`, its other checkboxes register for the parent and get an
+// id for its `aria-controls`. Without it, nothing registers and no id is generated.
+const isControlledChild = () => Boolean(checkboxGroupContext?.allValues.value && !props.parent)
+const generatedId = shallowRef(isControlledChild() ? useId(undefined, 'reka-checkbox') : undefined)
 
 // Optional Field participation: `injectFieldRootContext(null)` returns
 // `null` (instead of throwing) outside a `FieldRoot`, so every binding below
 // is inert — and byte-for-byte identical to before — when there is no Field.
 const fieldContext = injectFieldRootContext(null)
 
-const modelValue = useVModel(props as any, 'modelValue', emits as any, {
-  defaultValue: props.defaultValue ?? props.falseValue,
-  passive: (props.modelValue === undefined) as false,
-}) as Ref<TrueValue | FalseValue | 'indeterminate'>
+const modelValue = useControllableModel<TrueValue | FalseValue | 'indeterminate'>(props, emits, props.defaultValue ?? props.falseValue)
 
 // An unchecked checkbox can't be added once its group has reached `max`.
 const isGroupMaxReached = computed(() => {
   const max = checkboxGroupContext?.max.value
-  if (isNullish(max))
+  // A parent can always uncheck, and checks only up to `max`.
+  if (isNullish(max) || isParent.value)
     return false
   const values = checkboxGroupContext!.modelValue.value ?? []
   return !isValueEqualOrExist(values, props.value) && values.length >= max
@@ -107,8 +120,9 @@ const nativeDisabled = computed(() => Boolean(checkboxGroupContext?.disabled.val
 const disabled = computed(() => nativeDisabled.value || isGroupMaxReached.value)
 // Checkboxes inside a `CheckboxGroupRoot` share one Field, so none of them
 // takes the field's id (it would be duplicated) or acts as its control.
-const participatesAsControl = computed(() => Boolean(fieldContext) && !checkboxGroupContext)
-const resolvedId = computed(() => props.id ?? (participatesAsControl.value ? fieldContext?.fieldId.value : undefined))
+// Both contexts are injected once, so this never changes.
+const participatesAsControl = { value: Boolean(fieldContext) && !checkboxGroupContext }
+const resolvedId = computed(() => props.id ?? (participatesAsControl.value ? fieldContext?.fieldId.value : generatedId.value))
 const resolvedName = computed(() => props.name ?? fieldContext?.name.value)
 // `required` is a plain (non-optional-default) `Boolean` prop, so Vue casts
 // it to `false` rather than `undefined` when omitted — `props.required` can
@@ -121,6 +135,8 @@ const isChecked = computed(() => isEqual(modelValue.value, props.trueValue))
 
 const checkboxState = computed<CheckedState>(() => {
   if (!isNullish(checkboxGroupContext?.modelValue.value)) {
+    if (isParent.value)
+      return getParentState(checkboxGroupContext.allValues.value ?? [], checkboxGroupContext.modelValue.value)
     return isValueEqualOrExist(checkboxGroupContext.modelValue.value, props.value)
   }
   else {
@@ -130,19 +146,37 @@ const checkboxState = computed<CheckedState>(() => {
   }
 })
 
-function handleClick() {
+// A click toggles. Called with `true` or `false` (the agent bridge does), it sets that state instead,
+// so an indeterminate checkbox can be unchecked in one change.
+function handleClick(target?: unknown) {
   // Native `disabled` doesn't block clicks on a non-button (`asChild`), nor when
   // the checkbox is only blocked by the group's `max`.
   if (disabled.value)
     return
+  const to = typeof target === 'boolean' ? target : undefined
+  if (to !== undefined && checkboxState.value === to)
+    return
 
   // Captured before the update: a controlled `modelValue` only changes once
   // the parent re-renders.
-  const nextState = checkboxState.value !== true
+  const nextState = to ?? checkboxState.value !== true
 
   if (!isNullish(checkboxGroupContext?.modelValue.value)) {
-    const modelValueArray = [...(checkboxGroupContext.modelValue.value || [])]
-    if (isValueEqualOrExist(modelValueArray, props.value)) {
+    let modelValueArray = [...(checkboxGroupContext.modelValue.value || [])]
+    if (isParent.value) {
+      const disabledItems = getControlledItems().filter(item => item.disabled())
+      const isDisabledValue = (value: unknown) => disabledItems.some(item => isEqual(item.value(), value))
+      const allValues = checkboxGroupContext.allValues.value ?? []
+      const toggled = getParentToggleValue(allValues, modelValueArray, isDisabledValue, checkboxGroupContext.max.value)
+      // Checking only adds: a group with no room left stays as it is, where a click would clear it.
+      if (to === true && toggled.length <= modelValueArray.length)
+        return
+      // Unchecking a mixed parent clears what it can, the way a click on a checked one does.
+      modelValueArray = to === false && checkboxState.value !== true
+        ? modelValueArray.filter(value => isDisabledValue(value) || !isValueEqualOrExist(allValues, value))
+        : toggled
+    }
+    else if (isValueEqualOrExist(modelValueArray, props.value)) {
       const index = modelValueArray.findIndex(i => isEqual(i, props.value))
       modelValueArray.splice(index, 1)
     }
@@ -153,7 +187,7 @@ function handleClick() {
   }
   else {
     if (modelValue.value === 'indeterminate') {
-      modelValue.value = props.trueValue as TrueValue
+      modelValue.value = to === false ? props.falseValue as FalseValue : props.trueValue as TrueValue
     }
     else {
       modelValue.value = isChecked.value ? props.falseValue as FalseValue : props.trueValue as TrueValue
@@ -165,11 +199,15 @@ function handleClick() {
 }
 
 // A programmatic/parent-driven change updates `filled`, but isn't dirtying.
-watch(checkboxState, (state) => {
-  if (participatesAsControl.value)
+// Outside a Field (or inside a group) there is nothing to report, so no watcher is created.
+if (participatesAsControl.value) {
+  watch(checkboxState, (state) => {
     fieldContext?.reportControlState({ filled: state === true })
-})
+  })
+}
 
+// Depends on the element, which is set after mount. The template reads it last, so a checkbox
+// without a `name` (no hidden input either way) does not render a second time once it has mounted.
 const isFormControl = useFormControl(currentElement)
 // The hidden form input is rendered as a sibling (not nested) of the interactive
 // control to avoid the `nested-interactive` a11y violation. That makes this a
@@ -226,16 +264,55 @@ onMounted(() => {
 })
 onBeforeUnmount(() => unregisterControl?.())
 
-provideCheckboxRootContext({
+function getControlledItems() {
+  const allValues = checkboxGroupContext!.allValues.value ?? []
+  return [...checkboxGroupContext!.items].filter(item => isValueEqualOrExist(allValues, item.value()))
+}
+
+const ariaControls = computed(() => isParent.value
+  ? getControlledItems().map(item => item.id()).filter(Boolean).join(' ') || undefined
+  : undefined)
+
+if (checkboxGroupContext) {
+  const items = checkboxGroupContext!.items
+  const item = {
+    value: () => props.value,
+    disabled: () => nativeDisabled.value,
+    id: () => resolvedId.value,
+  }
+  // Reused if `allValues` (or `parent`) changes back and forth.
+  let id = generatedId.value
+  onMounted(() => {
+    if (isControlledChild())
+      items.add(item)
+  })
+  // Changed after mount: no SSR to match, so a client-side id is enough. Its own prefix
+  // keeps it apart from `useId`'s ids.
+  watch(isControlledChild, (controlled) => {
+    if (controlled) {
+      id ??= `reka-checkbox-late-${++lateIdCount}`
+      generatedId.value = id
+      items.add(item)
+    }
+    else {
+      generatedId.value = undefined
+      items.delete(item)
+    }
+  })
+  onBeforeUnmount(() => items.delete(item))
+}
+
+const agentContext = provideCheckboxRootContext({
   disabled: nativeDisabled,
   state: checkboxState,
 })
+useAgentRegistration('checkbox', agentContext, props, currentElement, handleClick)
 </script>
 
 <template>
   <component
-    v-bind="{ ...fieldContext?.dataAttributes.value, ...$attrs, ...scopeIdAttrs, ...getFieldAriaAttrs() }"
-    :is="checkboxGroupContext?.rovingFocus.value ? RovingFocusItem : Primitive"
+    v-bind="{ ...fieldContext?.dataAttributes.value, 'aria-controls': ariaControls, ...$attrs, ...scopeIdAttrs, ...getFieldAriaAttrs() }"
+    :is="checkboxGroupContext?.rovingFocus.value ? checkboxGroupContext.RovingFocusItem : Primitive"
     :id="resolvedId"
     :ref="forwardRef"
     role="checkbox"
@@ -248,7 +325,7 @@ provideCheckboxRootContext({
     :data-state="getState(checkboxState)"
     :aria-disabled="disabled ? 'true' : undefined"
     :data-disabled="nativeDisabled ? '' : undefined"
-    :disabled="nativeDisabled"
+    :disabled="disabledAttr(nativeDisabled, props.as, props.asChild)"
     :focusable="checkboxGroupContext?.rovingFocus.value ? !nativeDisabled : undefined"
     @keydown.enter.prevent="() => {
       // According to WAI ARIA, Checkboxes don't activate on enter keypress
@@ -264,7 +341,7 @@ provideCheckboxRootContext({
   </component>
 
   <VisuallyHiddenInput
-    v-if="isFormControl && resolvedName && !checkboxGroupContext"
+    v-if="!checkboxGroupContext && resolvedName && isFormControl"
     type="checkbox"
     :checked="!!checkboxState"
     :name="resolvedName"

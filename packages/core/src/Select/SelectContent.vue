@@ -3,7 +3,7 @@ import type {
   SelectContentImplEmits,
   SelectContentImplProps,
 } from './SelectContentImpl.vue'
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, ref, useAttrs, watch } from 'vue'
 
 export type SelectContentEmits = SelectContentImplEmits
 
@@ -46,38 +46,33 @@ onMounted(() => {
 const presenceRef = ref<InstanceType<typeof Presence>>()
 
 const present = computed(() => props.forceMount || rootContext.open.value)
+
+// Whether the root is still the content, which stays until its exit is over.
+// It follows the Presence one step behind: the Presence takes its element out
+// in its own update, and only then does the root swap to the fragment below.
+// Swapping in the update that ends the Presence would mount the fragment's
+// holder while a Vue `<Transition>` around the content is starting its leave,
+// and entering a new root there ends that leave at once. A post-flush watcher
+// runs in the same tick, so the options are still never missing from a paint
+// and the trigger keeps its label.
 const renderPresence = ref(present.value)
+watch(
+  [present, () => presenceRef.value?.present],
+  ([isPresent, isPresenceMounted]) => {
+    renderPresence.value = isPresent || !!isPresenceMounted
+  },
+  { flush: 'post' },
+)
 
-let renderPresenceTimeout: ReturnType<typeof setTimeout> | undefined
-
-function clearRenderPresenceTimeout() {
-  if (renderPresenceTimeout) {
-    clearTimeout(renderPresenceTimeout)
-    renderPresenceTimeout = undefined
-  }
-}
-
-watch(present, (_value, _oldValue, onCleanup) => {
-  // Toggle render presence after a delay (nextTick is not enough)
-  // to allow children to re-render with the latest state.
-  // Otherwise, they would remain in the old state during the transition,
-  // which would prevent the animation that depend on state (e.g., data-[state=closed])
-  // from being applied accurately.
-  // @see https://github.com/unovue/reka-ui/issues/1865
-  clearRenderPresenceTimeout()
-  renderPresenceTimeout = setTimeout(() => {
-    renderPresence.value = present.value
-    renderPresenceTimeout = undefined
-  })
-  onCleanup(clearRenderPresenceTimeout)
-})
-
-onUnmounted(clearRenderPresenceTimeout)
+// The agent marks written on the content still cover its items while they render off the page.
+const attrs = useAttrs()
+// Read on each render: attrs aren't reactive, and a change to them renders the component again.
+const agentMarks = () => Object.fromEntries(Object.entries(attrs).filter(([key]) => key.startsWith('data-agent-')))
 </script>
 
 <template>
   <Presence
-    v-if="present || renderPresence || presenceRef?.present"
+    v-if="present || renderPresence"
     ref="presenceRef"
     :present="present"
   >
@@ -90,7 +85,7 @@ onUnmounted(clearRenderPresenceTimeout)
     <Teleport :to="fragment">
       <SelectProvider :context="rootContext">
         <CollectionSlot>
-          <div>
+          <div v-bind="agentMarks()">
             <slot />
           </div>
         </CollectionSlot>

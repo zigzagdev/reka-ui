@@ -18,10 +18,14 @@ export interface RangeCalendarPrevSlot {
 <script setup lang="ts">
 import { computed } from 'vue'
 import { Primitive } from '@/Primitive'
+import { disabledAttr, useTranslations } from '@/shared'
 import { injectRangeCalendarRootContext } from './RangeCalendarRoot.vue'
 
 const props = withDefaults(defineProps<RangeCalendarPrevProps>(), { as: 'button' })
+
 defineSlots<RangeCalendarPrevSlot>()
+
+const t = useTranslations()
 
 const disabled = computed(() => rootContext.disabled.value || rootContext.isPrevButtonDisabled(props.prevPage))
 
@@ -38,11 +42,11 @@ function handleClick() {
   <Primitive
     :as="props.as"
     :as-child="props.asChild"
-    aria-label="Previous page"
+    :aria-label="t('calendarPrev')"
     :type="props.as === 'button' ? 'button' : undefined"
     :aria-disabled="disabled || undefined"
     :data-disabled="disabled || undefined"
-    :disabled="disabled"
+    :disabled="disabledAttr(disabled, props.as, props.asChild)"
     @click="handleClick"
   >
     <slot :disabled>

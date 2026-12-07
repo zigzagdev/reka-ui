@@ -2,10 +2,10 @@ import type { DateValue } from '@internationalized/date'
 import type { Ref } from 'vue'
 import type { Grid, Matcher } from '@/date'
 import type { DateFormatterOptions } from '@/shared/useDateFormatter'
-import { endOfMonth } from '@internationalized/date'
+import { endOfMonth, endOfYear } from '@internationalized/date'
 import { computed, ref, watch } from 'vue'
 import { createMonthGrid, isAfter, isBefore, isSameYearMonth, toDate } from '@/date'
-import { useDateFormatter } from '@/shared'
+import { useDateFormatter, useTranslations } from '@/shared'
 
 export type UseMonthPickerProps = {
   locale: Ref<string>
@@ -62,6 +62,7 @@ export function useMonthPickerState(props: UseMonthPickerStateProps) {
 }
 
 export function useMonthPicker(props: UseMonthPickerProps) {
+  const t = useTranslations()
   const formatter = useDateFormatter(props.locale.value)
 
   const resolveMatcher = (matcher?: Matcher | Ref<Matcher | undefined>) =>
@@ -119,13 +120,9 @@ export function useMonthPicker(props: UseMonthPickerProps) {
       return true
 
     const currentDate = grid.value.value
-    if (prevPageFunc || props.prevPage.value) {
-      const prevDate = (prevPageFunc || props.prevPage.value)!(currentDate)
-      return isBefore(endOfMonth(prevDate.set({ month: 12 })), props.minValue.value)
-    }
-
-    const prevYear = currentDate.subtract({ years: 1 }).set({ month: 12, day: 31 })
-    return isBefore(prevYear, props.minValue.value)
+    const getPreviousPage = prevPageFunc || props.prevPage.value
+    const prevDate = getPreviousPage ? getPreviousPage(currentDate) : currentDate.subtract({ years: 1 })
+    return isBefore(endOfYear(prevDate), props.minValue.value)
   }
 
   const nextPage = (nextPageFunc?: (date: DateValue) => DateValue) => {
@@ -176,7 +173,7 @@ export function useMonthPicker(props: UseMonthPickerProps) {
     return formatter.fullYear(toDate(grid.value.value), headingFormatOptions.value)
   })
 
-  const fullCalendarLabel = computed(() => `${props.calendarLabel.value ?? 'Month Picker'}, ${headingValue.value}`)
+  const fullCalendarLabel = computed(() => `${props.calendarLabel.value ?? t('monthPickerLabel')}, ${headingValue.value}`)
 
   return {
     isMonthDisabled,

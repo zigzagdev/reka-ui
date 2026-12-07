@@ -2,11 +2,14 @@
 import type { ComponentPublicInstance } from 'vue'
 import type { PrimitiveProps } from '@/Primitive'
 import { useCollection } from '@/Collection'
-import { getActiveElement, useForwardExpose } from '@/shared'
+import { getActiveElement, useForwardExpose, useTranslations } from '@/shared'
+import { resolveElement } from '@/shared/resolveElement'
 
 export interface ToastViewportProps extends PrimitiveProps {
   /**
    * The keys to use as the keyboard shortcut that will move focus to the toast viewport.
+   * Every entry must be pressed together: a modifier (`altKey`, `ctrlKey`, `metaKey`,
+   * `shiftKey`), a key code (`KeyT`) or a key name (`t`).
    * @defaultValue ['F8']
    */
   hotkey?: string[]
@@ -14,7 +17,8 @@ export interface ToastViewportProps extends PrimitiveProps {
    * An author-localized label for the toast viewport to provide context for screen reader users
    * when navigating page landmarks. The available `{hotkey}` placeholder will be replaced for you.
    * Alternatively, you can pass in a custom function to generate the label.
-   * @defaultValue 'Notifications ({hotkey})'
+   * Defaults to the `toastViewportLabel` message of `ConfigProvider`.
+   * @default 'Notifications ({hotkey})'
    */
   label?: string | ((hotkey: string) => string)
 }
@@ -36,9 +40,11 @@ defineOptions({
 
 const props = withDefaults(defineProps<ToastViewportProps>(), {
   hotkey: () => ['F8'], // from VIEWPORT_DEFAULT_HOTKEY
-  label: 'Notifications ({hotkey})',
   as: 'ol',
 })
+
+const t = useTranslations()
+
 const { hotkey, label } = toRefs(props)
 
 const { forwardRef, currentElement } = useForwardExpose()
@@ -69,9 +75,19 @@ function forwardPrimitiveRef(ref: Element | ComponentPublicInstance | null) {
   forwardRef(ref)
 }
 
+const MODIFIER_KEYS = ['altKey', 'ctrlKey', 'metaKey', 'shiftKey'] as const
+
+// Every entry must match: a modifier flag, the key's `event.code` (`KeyT`), or its
+// `event.key` (`t`), so hotkeys written as key names keep working.
+function isHotkeyEntryPressed(event: KeyboardEvent, key: string) {
+  if ((MODIFIER_KEYS as readonly string[]).includes(key))
+    return event[key as typeof MODIFIER_KEYS[number]]
+  return event.code === key || event.key === key
+}
+
 useEventListener('keydown', (event: KeyboardEvent) => {
   const isHotkeyPressed = hotkey.value.length !== 0
-    && hotkey.value.every(key => event[key as keyof KeyboardEvent] || event.code === key)
+    && hotkey.value.every(key => isHotkeyEntryPressed(event, key))
   if (isHotkeyPressed)
     viewportElement.value?.focus()
 })
@@ -80,10 +96,22 @@ onMounted(() => {
   providerContext.onViewportChange(currentElement.value)
   viewportElement.value = currentElement.value
   observer = new MutationObserver(() => {
-    const element = unrefElement(primitiveRef as ComponentPublicInstance)
+    // A slot that renders several nodes (e.g. an element next to a `v-if` comment) has a
+    // fragment anchor as its root, so read the element inside it.
+    const element = resolveElement(primitiveRef)
     // An `asChild` slot that renders nothing leaves a comment anchor, which can't hold toasts.
-    if (element instanceof HTMLElement)
+    if (element instanceof HTMLElement) {
       viewportElement.value = element
+    }
+    // An emptied `asChild` slot takes any hover or focus inside it along, as a replaced
+    // element does below. A window-blur pause is kept.
+    else if (viewportElement.value) {
+      // A removed focused element sends no `focusout`.
+      providerContext.focused.value = false
+      pendingPointerLeave.value = true
+      if (!isPausedByWindowBlur())
+        releasePause(viewportElement.value)
+    }
   })
   observer.observe(unrefElement(branchRef)!, { childList: true })
 })
@@ -98,8 +126,13 @@ const pendingPointerLeave = ref(false)
 // current element when the element is replaced after mount.
 watch(viewportElement, (element) => {
   const previous = providerContext.viewport.value
-  if (!element || !previous || element === previous)
+  if (!element || element === previous)
     return
+  // An `asChild` viewport that mounted empty publishes its first element here.
+  if (!previous) {
+    providerContext.onViewportChange(element)
+    return
+  }
 
   // The pause listeners on the old element are gone, and focus or hover inside it went
   // with it, so release its pause while the toasts still listen there. A window-blur
@@ -151,9 +184,17 @@ function isPausedByWindowBlur() {
 
 // Releases a blur pause, including one left over after the last toast closed, which would
 // otherwise keep later toasts from ever starting their timers.
+//
+// The window gets its focus back before the element that had it, and the `focus` of that
+// element can come in a later task. The active element is already back, so read the focus
+// pause from it: releasing first would run the timers until the element `focus` pauses again.
 useEventListener('focus', () => {
   windowBlurred.value = false
-  releasePause(viewportElement.value)
+  const viewport = viewportElement.value
+  if (hasToasts.value && viewport)
+    providerContext.focused.value = viewport.contains(getActiveElement())
+  if (!shouldPause())
+    releasePause(viewport)
 })
 
 // Focus inside the viewport and a press on a toast always pause. Hover and window blur
@@ -320,7 +361,7 @@ function getSortedTabbableCandidates({ tabbingDirection }: { tabbingDirection: '
   <DismissableLayerBranch
     ref="branchRef"
     role="region"
-    :aria-label="typeof label === 'string' ? label.replace('{hotkey}', hotkeyMessage) : label(hotkeyMessage)"
+    :aria-label="label === undefined ? t('toastViewportLabel', { hotkey: hotkeyMessage }) : typeof label === 'string' ? label.replace('{hotkey}', hotkeyMessage) : label(hotkeyMessage)"
     tabindex="-1"
     :style="{
       // incase list has size when empty (e.g. padding), we remove pointer events so

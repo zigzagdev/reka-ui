@@ -2,7 +2,7 @@
 import type { ComputedRef, Ref } from 'vue'
 import type { FieldValidationMode } from '@/Field/useFieldValidation'
 import type { PrimitiveProps } from '@/Primitive'
-import { createContext, useForwardExpose } from '@/shared'
+import { createRekaContext, useForwardExpose } from '@/shared'
 
 export interface FormRootProps extends PrimitiveProps {
   /**
@@ -58,7 +58,7 @@ export interface FormRootContext {
 }
 
 export const [injectFormRootContext, provideFormRootContext]
-  = createContext<FormRootContext>('FormRoot')
+  = createRekaContext<FormRootContext>('FormRoot')
 </script>
 
 <script setup lang="ts">
@@ -137,6 +137,7 @@ function focusFirstInvalid() {
 // Set on a valid submit, so server `errors` arriving in response focus the
 // first field they invalidate.
 let awaitingServerErrors = false
+let usedFormSubmitOnce = false
 
 watch(serverErrors, async () => {
   if (!awaitingServerErrors)
@@ -161,7 +162,10 @@ function handleSubmit(event: Event) {
   awaitingServerErrors = true
   emit('submit', event as SubmitEvent)
 
-  if (instance?.vnode.props?.onFormSubmit) {
+  const listeners = instance?.vnode.props
+  if (listeners?.onFormSubmit || (listeners?.onFormSubmitOnce && !usedFormSubmitOnce)) {
+    if (listeners.onFormSubmitOnce)
+      usedFormSubmitOnce = true
     event.preventDefault()
     emit('formSubmit', getValues(), event as SubmitEvent)
   }

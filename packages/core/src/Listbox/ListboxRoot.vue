@@ -1,25 +1,34 @@
 <script lang="ts">
+import type { SelectionSelector as SelectionSelectorType } from './selectionSelector'
 import type { PrimitiveProps } from '@/Primitive'
+import type { KeyedSelector } from '@/shared/createKeyedSelector'
 import type { AcceptableValue, DataOrientation, Direction, FormFieldProps } from '@/shared/types'
 import { usePrimitiveElement } from '@/Primitive'
 import { getFocusIntent } from '@/RovingFocus/utils'
-import { createContext, findValuesBetween, getActiveElement, useDirection, useFormControl, useKbd, useTypeahead } from '@/shared'
+import { createRekaContext, findValuesBetween, getActiveElement, useDirection, useFormControl, useKbd, useTypeahead } from '@/shared'
 import { Primitive } from '..'
 
 type ListboxRootContext<T> = {
   modelValue: Ref<T | Array<T> | undefined>
-  onValueChange: (val: T) => void
+  onValueChange: (val: T) => boolean
+  onSelection: (element: HTMLElement, select: () => boolean) => void
   multiple: Ref<boolean>
+  max: Ref<number>
+  exceedsMax: (values: Array<T>) => boolean
   orientation: Ref<DataOrientation>
   dir: Ref<Direction>
   disabled: Ref<boolean>
   highlightOnHover: Ref<boolean>
   loop: Ref<boolean>
   highlightedElement: Ref<HTMLElement | null>
+  /** `highlightedElement` as a keyed selector: an item reads its own cell, so a highlight move re-renders two items. */
+  highlight?: KeyedSelector<HTMLElement>
+  /** The selection as a keyed selector: an item reads its own cell instead of comparing against the whole model. */
+  selection?: SelectionSelectorType<T>
   isVirtual: Ref<boolean>
-  virtualFocusHook: EventHook<{ event?: Event, scroll: boolean }>
+  virtualFocusHook: EventHook<{ event?: Event, scroll: boolean, keepFocus?: boolean, isStale?: () => boolean }>
   virtualKeydownHook: EventHook<KeyboardEvent>
-  virtualHighlightHook: EventHook<any>
+  virtualHighlightHook: EventHook<{ value: any, focus?: boolean }>
   by?: string | ((a: T, b: T) => boolean)
   firstValue?: Ref<T | undefined>
   selectionBehavior?: Ref<'toggle' | 'replace'>
@@ -38,7 +47,7 @@ type ListboxRootContext<T> = {
 }
 
 export const [injectListboxRootContext, provideListboxRootContext]
-  = createContext<ListboxRootContext<AcceptableValue>>('ListboxRoot')
+  = createRekaContext<ListboxRootContext<AcceptableValue>>('ListboxRoot')
 
 /** Controls highlight scrolling while a parent composite is being positioned. */
 type ListboxHighlightScrollContext = {
@@ -47,7 +56,15 @@ type ListboxHighlightScrollContext = {
 }
 
 export const [injectListboxHighlightScrollContext, provideListboxHighlightScrollContext]
-  = createContext<ListboxHighlightScrollContext>('ListboxHighlightScroll')
+  = createRekaContext<ListboxHighlightScrollContext>('ListboxHighlightScroll')
+
+export interface ListboxHighlightItemOptions {
+  /**
+   * Whether to move focus to the highlighted item.
+   * @defaultValue true
+   */
+  focus?: boolean
+}
 
 export interface ListboxRootProps<T = AcceptableValue> extends PrimitiveProps, FormFieldProps {
   /** The controlled value of the listbox. Can be binded with `v-model`. */
@@ -56,6 +73,14 @@ export interface ListboxRootProps<T = AcceptableValue> extends PrimitiveProps, F
   defaultValue?: T | Array<T>
   /** Whether multiple options can be selected or not. */
   multiple?: boolean
+  /**
+   * Maximum number of options the user can select. Only applies when `multiple` is `true`.
+   * A selection that would go over it (click, <kbd>Enter</kbd>, range or select-all) is blocked
+   * and emits `invalid`. `0` means no limit. It does not clamp a `modelValue` set programmatically.
+   *
+   * @defaultValue 0
+   */
+  max?: number
   /** The orientation of the listbox. <br>Mainly so arrow navigation is done accordingly (left & right vs. up & down) */
   orientation?: DataOrientation
   /** The reading direction of the listbox when applicable. <br> If omitted, inherits globally from `ConfigProvider` or assumes LTR (left-to-right) reading mode. */
@@ -73,6 +98,15 @@ export interface ListboxRootProps<T = AcceptableValue> extends PrimitiveProps, F
   loop?: boolean
   /** Use this to compare objects by a particular field, or pass your own comparison function for complete control over how objects are compared. */
   by?: string | ((a: T, b: T) => boolean)
+  /**
+   * When `true`, a programmatic `modelValue` change made while focus is outside the listbox
+   * (e.g. on a text input) highlights the selected item without focusing it or scrolling the
+   * page to it, so focus stays where it is. A virtualized list still scrolls its own viewport
+   * to the item. When focus is already inside the listbox, focus follows the new highlight as
+   * usual. User interaction (click, keyboard, typeahead) is not affected.
+   * @defaultValue false
+   */
+  keepFocusOnValueChange?: boolean
 }
 
 export type ListboxRootEmits<T = AcceptableValue> = {
@@ -84,6 +118,8 @@ export type ListboxRootEmits<T = AcceptableValue> = {
   'entryFocus': [event: CustomEvent]
   /** Event handler called when the mouse leave the container */
   'leave': [event: Event]
+  /** Event handler called when a selection is blocked because it would go over `max`. The payload is the first value over the limit. */
+  'invalid': [payload: T]
 }
 </script>
 
@@ -94,10 +130,15 @@ import { createEventHook, useVModel } from '@vueuse/core'
 import { isClient } from '@vueuse/shared'
 import { nextTick, ref, toRefs, watch } from 'vue'
 import { useCollection } from '@/Collection'
+import { createKeyedSelector } from '@/shared/createKeyedSelector'
+import { useLazySlotProps } from '@/shared/lazySlotProps'
+import { useAgentRegistration } from '@/shared/useAgentRegistration'
 import { VisuallyHiddenInput } from '@/VisuallyHidden'
+import { SelectionSelector } from './selectionSelector'
 import { compare } from './utils'
 
 const props = withDefaults(defineProps<ListboxRootProps>(), {
+  max: 0,
   selectionBehavior: 'toggle',
   orientation: 'vertical',
 })
@@ -110,7 +151,7 @@ defineSlots<{
   }) => any
 }>()
 
-const { multiple, highlightOnHover, loop, orientation, disabled, selectionBehavior, dir: propDir } = toRefs(props)
+const { multiple, max, highlightOnHover, loop, orientation, disabled, selectionBehavior, dir: propDir } = toRefs(props)
 const { getItems, getItem } = useCollection<{ value: T }>({ isProvider: true })
 const { handleTypeaheadSearch } = useTypeahead()
 const { primitiveElement, currentElement } = usePrimitiveElement()
@@ -135,13 +176,37 @@ const modelValue = useVModel(props, 'modelValue', emits, {
   deep: true,
 }) as Ref<T | T[] | undefined>
 
+const selection = new SelectionSelector<T>(() => modelValue.value, props.by)
+
+// Read when a consumer slot uses it, not when the slot is rendered: the slot is rendered by this
+// root's element, and a model read there re-renders it, and through it every item, on each selection.
+const slotProps = useLazySlotProps({ modelValue: () => modelValue.value })
+
+// Blocks a multiple selection that would go over `max`, emitting `invalid` with the first value
+// over the limit. Returns `true` when the selection is blocked.
+function exceedsMax(values: Array<T | AcceptableValue>) {
+  if (!multiple.value || !max.value || values.length <= max.value)
+    return false
+  emits('invalid', values[max.value] as T)
+  return true
+}
+
 function onValueChange(val: T) {
-  isUserAction.value = true
   if (props.multiple) {
     const modelArray = Array.isArray(modelValue.value) ? [...modelValue.value] : []
     const index = modelArray.findIndex(i => compare(i, val, props.by))
+    // Check before flagging a user action: a blocked selection changes nothing, so the flag
+    // would never be released and later programmatic changes would skip the highlight.
+    if (props.selectionBehavior === 'toggle' && index === -1 && exceedsMax([...modelArray, val]))
+      return false
+    isUserAction.value = true
     if (props.selectionBehavior === 'toggle') {
-      index === -1 ? modelArray.push(val) : modelArray.splice(index, 1)
+      if (index === -1) {
+        modelArray.push(val)
+      }
+      else {
+        modelArray.splice(index, 1)
+      }
       modelValue.value = modelArray
     }
     else {
@@ -150,6 +215,7 @@ function onValueChange(val: T) {
     }
   }
   else {
+    isUserAction.value = true
     if (props.selectionBehavior === 'toggle') {
       if (compare(modelValue.value, val, props.by))
         modelValue.value = undefined
@@ -163,18 +229,31 @@ function onValueChange(val: T) {
   setTimeout(() => {
     isUserAction.value = false
   }, 1)
+
+  return true
 }
 
 const highlightedElement = ref<HTMLElement | null>(null)
+const highlight = createKeyedSelector<HTMLElement>(() => highlightedElement.value)
 const previousElement = ref<HTMLElement | null>(null)
 const isVirtual = ref(false)
 const isComposing = ref(false)
-const virtualFocusHook = createEventHook<{ event?: Event, scroll: boolean }>()
+type SelectionRecoveryCandidate = { ref: HTMLElement, value: T }
+type SelectionRecovery = {
+  token: number
+  selectedElement: HTMLElement
+  candidates: SelectionRecoveryCandidate[]
+  activeElement: Element | null
+}
+let selectionRecoveryToken = 0
+let pendingSelectionRecovery: SelectionRecovery | undefined
+const virtualFocusHook = createEventHook<{ event?: Event, scroll: boolean, keepFocus?: boolean, isStale?: () => boolean }>()
 const virtualKeydownHook = createEventHook<KeyboardEvent>()
-const virtualHighlightHook = createEventHook<T>()
+const virtualHighlightHook = createEventHook<{ value: T, focus?: boolean }>()
 
 function getCollectionItem() {
-  return getItems().map(i => i.ref).filter(i => i.dataset.disabled !== '')
+  // `getItems()` already leaves the disabled items out.
+  return getItems().map(i => i.ref)
 }
 
 function changeHighlight(el: HTMLElement, scrollIntoView = true, focus?: boolean) {
@@ -207,17 +286,124 @@ function changeHighlight(el: HTMLElement, scrollIntoView = true, focus?: boolean
   emits('highlight', highlightedItem)
 }
 
-function highlightItem(value: T) {
+function cancelSelectionRecovery() {
+  selectionRecoveryToken++
+  pendingSelectionRecovery = undefined
+}
+
+function recoverSelectionFocus(token: number) {
+  if (selectionRecoveryToken !== token)
+    return
+
+  const recovery = pendingSelectionRecovery
+  if (!recovery || recovery.token !== token)
+    return
+
+  pendingSelectionRecovery = undefined
+
+  const root = currentElement.value
+  const activeElement = getActiveElement()
+  // The selection-specific token and the captured focus owner are required in
+  // addition to `body`: body by itself is not permission to steal focus.
+  const focusWasLostWithRemoval = !activeElement || activeElement === document.body || activeElement === document.documentElement
+  const focusOwnerWasCaptured = !!recovery.activeElement && recovery.selectedElement.contains(recovery.activeElement)
+  if (
+    isVirtual.value
+    || disabled.value
+    || !focusable.value
+    || !root?.isConnected
+    || !focusWasLostWithRemoval
+    || !focusOwnerWasCaptured
+    || recovery.selectedElement.isConnected
+    || (highlightedElement.value && highlightedElement.value !== recovery.selectedElement)
+  ) {
+    return
+  }
+
+  const currentItems = getItems()
+  const selectedIndex = recovery.candidates.findIndex(candidate => candidate.ref === recovery.selectedElement)
+  if (selectedIndex === -1)
+    return
+
+  if (previousElement.value === recovery.selectedElement || !previousElement.value?.isConnected)
+    previousElement.value = null
+
+  const findSurvivingItem = (candidate: SelectionRecoveryCandidate) => {
+    const item = currentItems.find(current => compare(current.value, candidate.value, props.by))
+    return item?.ref.isConnected ? item : undefined
+  }
+
+  const candidates = [
+    ...recovery.candidates.slice(selectedIndex + 1),
+    ...recovery.candidates.slice(0, selectedIndex).reverse(),
+  ]
+  let target: SelectionRecoveryCandidate | undefined
+  for (const candidate of candidates) {
+    const item = findSurvivingItem(candidate)
+    if (item) {
+      target = item
+      break
+    }
+  }
+  if (target)
+    changeHighlight(target.ref)
+}
+
+function onSelection(element: HTMLElement, select: () => boolean) {
+  const token = ++selectionRecoveryToken
+  pendingSelectionRecovery = undefined
+
+  const activeElement = getActiveElement()
+  const wasFocused = !!activeElement && element.contains(activeElement)
+  const candidates = wasFocused && !isVirtual.value && !disabled.value && focusable.value && element?.isConnected
+    ? getItems(true)
+    : []
+  const recovery = wasFocused && candidates.some(candidate => candidate.ref === element)
+    ? {
+        token,
+        selectedElement: element,
+        candidates: candidates.map(candidate => ({ ref: candidate.ref, value: candidate.value })),
+        activeElement,
+      }
+    : undefined
+
+  if (!select()) {
+    // A blocked max selection still highlighted the attempted item before focus recovery
+    // was introduced. Preserve that behavior without creating a recovery callback.
+    if (selectionRecoveryToken === token) {
+      pendingSelectionRecovery = undefined
+      changeHighlight(element)
+    }
+    return
+  }
+
+  // A synchronous consumer callback may trigger another selection. The newer interaction
+  // owns the token and any pending recovery it created.
+  if (selectionRecoveryToken !== token)
+    return
+
+  // A controlled consumer may intentionally move focus while handling the model update.
+  // Preserve that ownership instead of re-focusing the item as part of the selection flow.
+  const focusMoved = getActiveElement() !== activeElement
+  if (!focusMoved)
+    changeHighlight(element)
+
+  if (recovery && !focusMoved && selectionRecoveryToken === token) {
+    pendingSelectionRecovery = recovery
+    nextTick(() => recoverSelectionFocus(token))
+  }
+}
+
+function highlightItem(value: T, options: ListboxHighlightItemOptions = {}) {
+  // `undefined` keeps the default: focus the item unless focus belongs to a filter input.
+  const focus = options.focus === false ? false : undefined
   if (isVirtual.value) {
-    // @ts-expect-error known type issue https://github.com/vueuse/vueuse/issues/4610
-    virtualHighlightHook.trigger(value)
+    virtualHighlightHook.trigger({ value, focus })
   }
   else {
     const item = getItems().find(i => compare(i.value, value, props.by))
-    if (item) {
-      highlightedElement.value = item.ref
-      changeHighlight(item.ref)
-    }
+    if (item)
+      changeHighlight(item.ref, true, focus)
   }
 }
 
@@ -250,13 +436,14 @@ function onKeydownTypeAhead(event: KeyboardEvent) {
     if (isMetaKey && event.key === 'a' && multiple.value) {
       const collection = getItems()
       const values = collection.map(i => i.value)
-      modelValue.value = [...values]
       event.preventDefault()
+      if (!exceedsMax(values))
+        modelValue.value = [...values]
       const lastItem = collection.at(-1)
       if (lastItem)
         changeHighlight(lastItem.ref)
     }
-    else if (!isMetaKey) {
+    else if (!isMetaKey && event.key.length === 1) {
       const el = handleTypeaheadSearch(event.key, getItems())
       if (el)
         changeHighlight(el)
@@ -284,6 +471,7 @@ function highlightFirstItem() {
 }
 
 function onLeave(event: Event) {
+  cancelSelectionRecovery()
   const el = highlightedElement.value
 
   if ((el as Node)?.isConnected) {
@@ -305,6 +493,7 @@ async function onFocusOut(event: FocusEvent) {
 }
 
 function onEnter(event: Event) {
+  cancelSelectionRecovery()
   const entryFocusEvent = new CustomEvent('listbox.entryFocus', { bubbles: false, cancelable: true })
   event.currentTarget?.dispatchEvent(entryFocusEvent)
   emits('entryFocus', entryFocusEvent)
@@ -394,11 +583,19 @@ function handleMultipleReplace(event: KeyboardEvent, targetEl: HTMLElement) {
       return
 
     const values = findValuesBetween(collection.map(i => i.value), firstValue.value, lastValue)
-    modelValue.value = values
+    if (!exceedsMax(values))
+      modelValue.value = values
   }
 }
 
-async function highlightSelected(event?: Event, scroll = true) {
+function highlightSelected(event?: Event, scroll = true) {
+  return highlightSelectedItem(event, scroll, false)
+}
+
+// `keepFocus` is set for a programmatic value change under `keepFocusOnValueChange` while focus
+// is outside the listbox. It implies `scroll` is `false`. `isStale` is set under
+// `keepFocusOnValueChange`, and is `true` once a later value change has queued its own highlight.
+async function highlightSelectedItem(event: Event | undefined, scroll: boolean, keepFocus: boolean, isStale?: () => boolean) {
   // highlightSelected is called inside a watch with immediate set to true.
   // This results in code execution during SSR.
   // Ensure this code only runs in a browser environment, since it performs
@@ -406,12 +603,14 @@ async function highlightSelected(event?: Event, scroll = true) {
   if (!isClient)
     return
   await nextTick()
+  if (isStale?.())
+    return
   if (isVirtual.value) {
     // Trigger on nextTick for Virtualizer to be mounted.
     // `scroll` is `false` on the initial mount highlight, so the virtualizer sets
     // its roving-tabindex target without focusing/scrolling — otherwise a
     // virtualized Listbox below the fold would pull the page to it on load.
-    virtualFocusHook.trigger({ event, scroll })
+    virtualFocusHook.trigger({ event, scroll, keepFocus, isStale })
   }
   else {
     const collection = getCollectionItem()
@@ -434,36 +633,62 @@ async function highlightSelected(event?: Event, scroll = true) {
 // rather than via a shared flag released on a later tick.
 let hasHighlightedOnMount = false
 
+// Counts the value-change highlights queued under `keepFocusOnValueChange`. Each one decides
+// on focus when its change is made, so an earlier one must not run after a later change.
+let highlightGeneration = 0
+
 // watch for only programmatic changes
 watch(modelValue, () => {
   if (!isUserAction.value) {
     const scroll = hasHighlightedOnMount
     hasHighlightedOnMount = true
+    // With `keepFocusOnValueChange`, a change made while focus is elsewhere highlights the
+    // item the way the mount highlight does: no focus, and no `scrollIntoView`, which could
+    // scroll the page away from the focused element. Read the focus now, before the update
+    // renders: it may remove the focused item, and the focus would leave with it.
+    const keepFocus = scroll && !!props.keepFocusOnValueChange && !currentElement.value?.contains(getActiveElement())
+    const generation = props.keepFocusOnValueChange ? ++highlightGeneration : undefined
+    const isStale = generation === undefined ? undefined : () => generation !== highlightGeneration
     nextTick(() => {
-      highlightSelected(undefined, scroll)
+      if (!isStale?.())
+        highlightSelectedItem(undefined, scroll && !keepFocus, keepFocus, isStale)
     })
   }
 }, { immediate: true, deep: true })
 
 defineExpose({
+  /** The currently highlighted item element. */
   highlightedElement,
+  /**
+   * Highlight the item with the given value and scroll it into view. By default it also moves
+   * focus to the item; pass `{ focus: false }` to keep focus where it is (e.g. on an input).
+   */
   highlightItem,
+  /** Highlight the first enabled item. */
   highlightFirstItem,
+  /** Highlight the selected item, or the first enabled item when nothing is selected. */
   highlightSelected,
+  /** Get the registered items. */
   getItems,
 })
 
-provideListboxRootContext({
+const agentContext = provideListboxRootContext({
   modelValue,
   // @ts-expect-error ignoring
   onValueChange,
+  onSelection,
   multiple,
+  max,
+  exceedsMax,
   orientation,
   dir,
   disabled,
   highlightOnHover,
   loop,
   highlightedElement,
+  highlight,
+  // @ts-expect-error ignoring
+  selection,
   isVirtual,
   virtualFocusHook,
   virtualKeydownHook,
@@ -483,6 +708,7 @@ provideListboxRootContext({
   onCompositionEnd,
   highlightFirstItem,
 })
+useAgentRegistration('listbox', agentContext, props, currentElement)
 </script>
 
 <template>
@@ -495,7 +721,7 @@ provideListboxRootContext({
     @pointerleave="onLeave"
     @focusout="onFocusOut"
   >
-    <slot :model-value="modelValue" />
+    <slot v-bind="slotProps()" />
 
     <VisuallyHiddenInput
       v-if="isFormControl && name"
